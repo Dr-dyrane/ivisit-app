@@ -700,3 +700,24 @@ and remained unowned, unverified, pending, and dispatch-ineligible.
 Bounded implementation conclusion: the disposable browser rehearsal and
 canonical onboarding harness work. Business outcome conclusion: real Emel
 onboarding and the physical-device Festac field run remain **not yet proved**.
+
+### Neutral Festac idempotency replay - 2026-08-25
+
+To remove any dependence on a real discovered hospital, a second rehearsal used
+the fictional manifest-owned facility `[DEMO 6ef51e23] iVisit Hospital Festac
+Rehearsal` at `D Close, 6th Avenue, Festac Town, Lagos, Nigeria`. Emel was not
+referenced by the fixture or cleanup plan.
+
+- The rich setup produced exactly six doctors, six ambulances, four schedules,
+  one facility, and no request, payment, or Visit.
+- Two status reads remained empty and two cleanup previews were byte-identical,
+  proving that observation/reload does not provision duplicate operational data.
+- A separate full Festac matrix passed card ambulance, tracking, completion,
+  rating, cash ambulance, bed reservation, tip flow, and transition audit with
+  no failed assertions.
+- The matrix cleanup reached zero residue on pass one; pass two planned zero
+  mutations.
+- The retained rich fixture was then cleaned, previewed at zero, cleaned again,
+  and previewed at zero again.
+- No expired incomplete manifests existed before setup. No schema, migration,
+  production discovery contract, deployment, or EAS change was involved.

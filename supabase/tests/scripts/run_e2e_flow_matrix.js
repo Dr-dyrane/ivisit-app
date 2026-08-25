@@ -42,8 +42,8 @@ const FIXTURE_REGIONS = Object.freeze({
   festac: {
     latitude: 6.4698,
     longitude: 3.2833,
-    address: 'Festac Town, Lagos, Nigeria',
-    facilityLabel: 'Festac Care Operations Rehearsal',
+    address: 'D Close, 6th Avenue, Festac Town, Lagos, Nigeria',
+    facilityLabel: 'iVisit Hospital Festac Rehearsal',
   },
 });
 

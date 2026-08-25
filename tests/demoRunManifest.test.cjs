@@ -227,8 +227,8 @@ test('browser fixture can target Festac without changing production discovery co
     'utf8'
   );
   assert.match(runner, /fixture-region/);
-  assert.match(runner, /Festac Care Operations Rehearsal/);
-  assert.match(runner, /Festac Town, Lagos, Nigeria/);
+  assert.match(runner, /iVisit Hospital Festac Rehearsal/);
+  assert.match(runner, /D Close, 6th Avenue, Festac Town, Lagos, Nigeria/);
   assert.match(runner, /fixtureRegion: FIXTURE_REGION/);
   assert.match(runner, /'operations-rich'/);
 });
