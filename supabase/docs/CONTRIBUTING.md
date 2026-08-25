@@ -77,9 +77,10 @@ Deployment SQL may be emitted temporarily to apply an already-reviewed pillar de
 └──────────────────────┬──────────────────────────┘
                        │
         ┌──────────────┴──────────────┐
-   ivisit-app (Expo)          ivisit-console (Vite)
-   Alert.alert()              toast.error()
-   Redux + AsyncStorage       React local state
+   ivisit-app                 ivisit-console
+   Expo Router / RN           CRA / CRACO
+   Query + Zustand +          Query + route-owned
+   XState + Jotai             controllers/services
    Expo deep link             Browser redirect
 ```
 

@@ -837,3 +837,24 @@ only if the final patient JavaScript diff is intentionally released before
 **Next incomplete lane:** none for the Day 6 payment-to-tracking browser and
 runtime 1.0.8 release gate. Continue ordinary device observation; 1.0.9 remains
 a separate future native-build milestone.
+
+### 2026-08-25 forensic database mirror closure
+
+- Git history confirmed that the remaining broad and exact emergency realtime subscriptions have different
+  recovery responsibilities, and that `/map` automatic sparse coverage and explicit coverage mode are the
+  two intended bootstrap owners. None was consolidated.
+- A fresh linked public-schema type generation exposed a stale generated snapshot: live
+  `approve_demo_cash_payment`, `p_can_read_visit`, and `resolve_emergency_pricing` signatures were absent,
+  and onboarding candidate `claim_status` is non-null live. App and Console types were regenerated together.
+- Console's migration mirror was missing the July 19 demo settlement receiver and its dispatch-readiness
+  metadata branch. App remained correct and the receiver existed live. The canonical synchronization was
+  replayed without a new migration, schema deployment, data mutation, or EAS update.
+- `hardening:console-supabase-mirror` now verifies migrations, Supabase docs, generated types, canonical
+  scripts, and the shared `check-user`/`invite-user` receivers. It passed across 62 canonical files and is
+  included in `hardening:contract-drift-guard`.
+- Verification passed the live contract matrix with zero missing tables, columns, RPCs, or stale signatures;
+  demo-finance isolation 5/5; emergency continuity 7/7; App web export; Console 246/246 suites and
+  1,788/1,788 tests; and the optimized Console production build.
+
+**Business outcome remains separate:** neutral rehearsal and repository contracts are proved. A real claimed
+Festac facility, authorized organization representative, and real responder telemetry remain not yet proved.

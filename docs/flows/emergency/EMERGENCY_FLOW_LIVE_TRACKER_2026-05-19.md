@@ -6,7 +6,7 @@ last_updated: 2026-08-25
 
 # Emergency Flow Live Tracker
 
-Last updated: 2026-05-19
+Last updated: 2026-08-25
 
 Purpose: keep one current, compact reference for the emergency product flow while the broader docs repo remains noisy. Treat this as the working map for diagnosis and fixes. Older docs can provide history, but this tracker owns the present investigation.
 
@@ -21,6 +21,13 @@ Use this order before auditing or changing emergency tracking:
 5. `docs/flows/emergency/DEMO_MODE_COVERAGE_FLOW.md`: provider bootstrap and coverage behavior.
 
 Rule: do not re-audit from the whole docs repo unless these references are missing the answer. If older docs conflict with this tracker, treat the older doc as historical until reviewed.
+
+### Current reconciliation
+
+- The payment-to-tracking hydration race, request-owned pickup/facility truth, split realtime clocks, recovered rating replay, and provider-first discovery have repository fixes and continuity guards.
+- The risk annotations below identify regression-sensitive seams. They are not all open defects.
+- Neutral Festac rehearsal is proved and disposable. Real organization authority, live responder telemetry, and real-world recovery remain not yet proved.
+- App migrations are canonical for the shared database contract; Console carries a guarded mirror and must not diverge.
 
 ## Audit Posture
 
@@ -51,12 +58,12 @@ The app treats the bootstrapped provider experience as a real emergency flow. Us
    - Flow hook: `hooks/map/exploreFlow/useMapExploreFlow.js`
    - Bootstrap hook: `hooks/map/exploreFlow/useMapExploreDemoBootstrap.js`
    - Backend bootstrap: `supabase/functions/bootstrap-demo-ecosystem`
-   - Current risk: hospital/provider data may hydrate after tracking state starts.
+   - Protected seam: provider hydration can lag tracking startup; request-owned facility truth and provider-first discovery must remain intact.
 
 3. User selects care and commits request details.
    - Decision/commit flow: `hooks/map/exploreFlow/useMapCommitFlow.js`
    - Details/triage/payment stages: `components/map/views/commit*`
-   - Current risk: commit state and request state are separate clocks.
+   - Protected seam: commit presentation and canonical request hydration are separate clocks; the handoff must wait for the request-owned tracking snapshot.
 
 4. Payment or approval creates the active dispatch.
    - Controller: `components/map/views/commitPayment/useMapCommitPaymentController.js`
@@ -64,21 +71,21 @@ The app treats the bootstrapped provider experience as a real emergency flow. Us
    - Cash approval helper: `services/paymentService.js`
    - Auto-approval edge function: `supabase/functions/demo-approve-cash-payment/index.ts`
    - RPC/trigger: `approve_cash_payment`, `auto_assign_driver`, `auto_assign_ambulance`
-   - Current highest-risk seam: auto-approval can complete before the frontend has a hydrated responder/ambulance assignment.
+   - Protected seam: auto-approval can complete before responder hydration; the active-trip query and tracking-ready resolver own recovery.
 
 5. Active trip is normalized and synced.
    - Server query: `hooks/emergency/useActiveTripQuery.js`
    - Realtime: `hooks/emergency/useEmergencyRealtime.js`
    - Zustand store: `stores/emergencyTripStore.js`
    - XState lifecycle: `hooks/emergency/useTripLifecycle.js`
-   - Current risk: realtime merges into an existing trip but does not create the trip if the store has none.
+   - Protected seam: the broad user channel may recover a missing trip while the exact-request channel follows the known trip. Do not collapse these owners.
 
 6. Tracking sheet opens and renders.
    - Sheet lifecycle: `hooks/map/exploreFlow/useMapTracking.js`
    - Active request model: `components/map/core/mapActiveRequestModel.js`
    - Tracking state derivation: `components/map/views/tracking/mapTracking.derived.js`
    - Tracking base: `components/map/views/tracking/MapTrackingStageBase.jsx`
-   - Current risk: `requestId + hasActiveTrip` is not enough to guarantee a tracking-ready dispatch snapshot.
+   - Protected seam: `requestId + hasActiveTrip` alone is insufficient; rendering remains gated by the derived tracking-ready snapshot.
 
 7. Map telemetry and ambulance animation run.
    - Route sync: `hooks/map/tracking/useMapTrackingSync.js`
@@ -86,7 +93,7 @@ The app treats the bootstrapped provider experience as a real emergency flow. Us
    - Animation hook: `hooks/emergency/useAmbulanceAnimation.js`
    - Route sprite layer: `components/map/RouteLayer.jsx`
    - Heartbeat: `hooks/emergency/useEmergencyActions.js`
-   - Current risk: simulated responder heartbeat depends on resolving the active trip hospital in demo-scoped hospitals. If that fails, telemetry goes stale/lost.
+   - Protected seam: simulated heartbeat still depends on request-owned hospital resolution; demo provenance and telemetry recovery must stay aligned.
 
 8. Contact Dispatch opens from tracking.
    - Dossier: `docs/flows/emergency/architecture/contact-dispatch/CONTACT_DISPATCH_COMMUNICATION_ROOM_DOSSIER_V1.md`
@@ -95,7 +102,7 @@ The app treats the bootstrapped provider experience as a real emergency flow. Us
    - Tracking entry: `components/map/views/tracking/useMapTrackingController.js`
    - Service adapter: `services/emergencyChatService.js`
    - Edge reply: `supabase/functions/demo-dispatch-reply`
-   - Current risk: Contact Dispatch room creation requires the canonical emergency request UUID. Demo tracking can expose display/request ids, so passing the wrong id makes the modal show a connection error even though dispatch itself is active.
+   - Protected seam: Contact Dispatch requires the canonical emergency request UUID; display IDs remain labels only.
 
 ## State Authority Target
 

@@ -1,7 +1,7 @@
 ---
 status: living
 owner: architecture
-last_updated: 2026-05-24
+last_updated: 2026-08-25
 ---
 
 # iVisit Master Blueprint
@@ -70,18 +70,18 @@ The marketing site must not recreate authenticated patient flows.
 
 Current live-facing checkpoint:
 
-- Welcome is the locked first-paint foundation
-- Emergency is the next active hardening checkpoint
-- `app.ivisit.ng` is the live product-facing web PWA
-- preview hospitals remain allowed until live provider coverage expands
-- the detailed welcome + intake target is tracked in [flows/emergency/WELCOME_AND_INTAKE_FLOW_MAP.md](./flows/emergency/WELCOME_AND_INTAKE_FLOW_MAP.md)
-- the emergency action target is tracked in [flows/emergency/EMERGENCY_FLOW_LIVE_TRACKER_2026-05-19.md](./flows/emergency/EMERGENCY_FLOW_LIVE_TRACKER_2026-05-19.md) and [flows/emergency/MASTER_REFERENCE_FLOW_V1.md](./flows/emergency/MASTER_REFERENCE_FLOW_V1.md)
+- `app.ivisit.ng` is the live patient web PWA and version `1.0.8` remains the native production line.
+- Welcome, emergency intake, payment handoff, tracking, arrival, completion, and single-rating recovery have automated continuity coverage.
+- Provider-first hospital discovery and neutral Festac lifecycle rehearsals are implemented; a real claimed Festac organization and real responder telemetry remain separate business-outcome gates.
+- Preview coverage remains allowed until verified live provider coverage expands, but demo provenance must never become operational finance or organization truth.
+- The current emergency implementation and open seams are tracked in [flows/emergency/EMERGENCY_FLOW_LIVE_TRACKER_2026-05-19.md](./flows/emergency/EMERGENCY_FLOW_LIVE_TRACKER_2026-05-19.md).
 
 Current working model:
 
-- no git push until screen parity is tighter
-- deploy checkpoints to Vercel when a live-facing screen is stable enough to review
-- harden one screen at a time
+- Preserve canonical lifecycle owners and prove receiver authority before changing state behavior.
+- Verify web and cross-surface contracts before deployment.
+- Commit and push coherent repository changes; publish an EAS OTA only through a separately authorized, gated release decision.
+- Treat `1.0.9` as a future native build milestone, not an automatic destination for ordinary fixes.
 
 ## Experience Doctrine
 
