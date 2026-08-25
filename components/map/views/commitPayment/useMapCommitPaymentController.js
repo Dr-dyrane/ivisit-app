@@ -880,6 +880,8 @@ export function useMapCommitPaymentController({
             });
             await handleRequestComplete(lateCompletionPayload);
             await invalidateActiveTrip();
+            awaitingApprovalRef.current = false;
+            setPendingApproval?.(null);
             // OTA1 E5 review -- the SETTLEMENT_PENDING info line ("Dispatch is still
             // finalizing") must not survive under the DISPATCHED card. This is the only
             // DISPATCHED path reached with an info message already set.
@@ -1032,6 +1034,11 @@ export function useMapCommitPaymentController({
                 }
               });
           }, 2600);
+        } else if (approvalRequestId) {
+          // Real cash approval is completed by the organization in Console. Keep
+          // this mounted handoff watching canonical payment/request truth so the
+          // patient enters tracking without needing to reload the map.
+          watchPendingSettlement(approvalRequestId);
         }
         return;
       }

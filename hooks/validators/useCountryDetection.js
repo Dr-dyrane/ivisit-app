@@ -13,72 +13,42 @@ import { useOptionalLocation } from "../../contexts/GlobalLocationContext";
  * @returns {Object} - Country detection state
  */
 export default function useCountryDetection() {
-	const [country, setCountry] = useState(null);
-	const [loading, setLoading] = useState(true);
+	const fallbackCountry = countries.find((c) => c.code === "US") || countries[0];
+	const [country, setCountry] = useState(fallbackCountry);
+	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState(null);
 	
 	// Use cached location from GlobalLocationContext
-	const { location, hasPermission, isLoading: locationLoading } = useOptionalLocation();
+	const { location, hasPermission } = useOptionalLocation();
 
 	useEffect(() => {
-		detectCountry();
-	}, [location, hasPermission, locationLoading]);
+		let active = true;
 
-	const detectCountry = async () => {
-		try {
-			// If location is already available from global context, use it immediately
-			if (location && hasPermission) {
-				console.log("[useCountryDetection] Using cached location from GlobalLocationContext");
+		const detectCountry = async () => {
+			if (!location || !hasPermission) return;
+
+			setLoading(true);
+			setError(null);
+			try {
 				const geocode = await Location.reverseGeocodeAsync({
 					latitude: location.latitude,
 					longitude: location.longitude,
 				});
-
-				if (geocode[0]?.isoCountryCode) {
-					const found = countries.find(
-						(c) => c.code === geocode[0].isoCountryCode
-					);
-					if (found) {
-						setCountry(found);
-						setLoading(false);
-						return;
-					}
-				}
+				const isoCountryCode = geocode[0]?.isoCountryCode?.toUpperCase();
+				const found = countries.find((item) => item.code === isoCountryCode);
+				if (active && found) setCountry(found);
+			} catch (err) {
+				if (active) setError(err);
+			} finally {
+				if (active) setLoading(false);
 			}
-			
-			// If no cached location or permission, request it (fallback)
-			if (!locationLoading && !hasPermission) {
-				console.log("[useCountryDetection] No cached location, requesting permission...");
-				const { status } = await Location.requestForegroundPermissionsAsync();
+		};
 
-				if (status === "granted") {
-					const locationData = await Location.getCurrentPositionAsync({
-						accuracy: Location.Accuracy.Low,
-					});
-					const geocode = await Location.reverseGeocodeAsync(locationData.coords);
-
-					if (geocode[0]?.isoCountryCode) {
-						const found = countries.find(
-							(c) => c.code === geocode[0].isoCountryCode
-						);
-						if (found) {
-							setCountry(found);
-							setLoading(false);
-							return;
-						}
-					}
-				}
-			}
-		} catch (err) {
-			console.error("[useCountryDetection] Country detection error:", err);
-			setError(err);
-		}
-
-		// Fallback to US
-		const fallback = countries.find((c) => c.code === "US") || countries[0];
-		setCountry(fallback);
-		setLoading(false);
-	};
+		detectCountry();
+		return () => {
+			active = false;
+		};
+	}, [location, hasPermission]);
 
 	return { country, setCountry, loading, error };
 }

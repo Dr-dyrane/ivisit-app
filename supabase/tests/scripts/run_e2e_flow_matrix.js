@@ -26,7 +26,26 @@ const anonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY || process.env.SUPABAS
 const TEST_USER_PASSWORD = 'password123!';
 const PREPARE_BROWSER_FIXTURE = process.argv.includes('--prepare-browser-fixture');
 const BROWSER_FIXTURE_STATES = new Set(['ready', 'offered']);
-const BROWSER_FIXTURE_PROFILES = new Set(['standard', 'fleet-rich', 'provider-rich']);
+const BROWSER_FIXTURE_PROFILES = new Set([
+  'standard',
+  'fleet-rich',
+  'provider-rich',
+  'operations-rich',
+]);
+const FIXTURE_REGIONS = Object.freeze({
+  lagos: {
+    latitude: 6.525,
+    longitude: 3.38,
+    address: '1 E2E Validation Ave, Lagos, Nigeria',
+    facilityLabel: 'Flow Matrix Hospital',
+  },
+  festac: {
+    latitude: 6.4698,
+    longitude: 3.2833,
+    address: 'Festac Town, Lagos, Nigeria',
+    facilityLabel: 'Festac Care Operations Rehearsal',
+  },
+});
 
 function argumentValue(name, argv = process.argv.slice(2)) {
   const prefix = `--${name}=`;
@@ -36,6 +55,7 @@ function argumentValue(name, argv = process.argv.slice(2)) {
 
 const BROWSER_FIXTURE_STATE = argumentValue('browser-state') || 'ready';
 const BROWSER_FIXTURE_PROFILE = argumentValue('fixture-profile') || 'standard';
+const FIXTURE_REGION = argumentValue('fixture-region') || 'lagos';
 
 if (!supabaseUrl || !serviceRoleKey || !anonKey) {
   console.error('Missing Supabase credentials.');
@@ -47,6 +67,10 @@ if (PREPARE_BROWSER_FIXTURE && !BROWSER_FIXTURE_STATES.has(BROWSER_FIXTURE_STATE
 }
 if (PREPARE_BROWSER_FIXTURE && !BROWSER_FIXTURE_PROFILES.has(BROWSER_FIXTURE_PROFILE)) {
   console.error(`Unsupported browser fixture profile: ${BROWSER_FIXTURE_PROFILE}`);
+  process.exit(1);
+}
+if (!Object.hasOwn(FIXTURE_REGIONS, FIXTURE_REGION)) {
+  console.error(`Unsupported fixture region: ${FIXTURE_REGION}`);
   process.exit(1);
 }
 
@@ -447,9 +471,10 @@ async function runManifestCleanupPass(ctx, pass) {
 async function createFoundation(ctx) {
   const runLabel = TAG.slice(-8);
   const coordinateSeed = crypto.createHash('sha256').update(TAG).digest();
-  const hospitalLatitude = 6.525
+  const region = FIXTURE_REGIONS[FIXTURE_REGION];
+  const hospitalLatitude = region.latitude
     + (coordinateSeed.readUInt32BE(0) / 0xffffffff) * 0.001;
-  const hospitalLongitude = 3.38
+  const hospitalLongitude = region.longitude
     + (coordinateSeed.readUInt32BE(4) / 0xffffffff) * 0.001;
   const patient = await createAuthUser({
     email: email('patient'),
@@ -534,8 +559,8 @@ async function createFoundation(ctx) {
     .from('hospitals')
     .insert({
       organization_id: org.id,
-      name: `[DEMO ${runLabel}] Flow Matrix Hospital`,
-      address: '1 E2E Validation Ave',
+      name: `[DEMO ${runLabel}] ${region.facilityLabel}`,
+      address: region.address,
       latitude: hospitalLatitude,
       longitude: hospitalLongitude,
       coordinates: `SRID=4326;POINT(${hospitalLongitude} ${hospitalLatitude})`,
@@ -552,6 +577,11 @@ async function createFoundation(ctx) {
       provider_type: 'hospital',
       emergency_eligible: true,
       dispatch_eligible: true,
+      booking_eligible: true,
+      specialties: ['Emergency Medicine', 'Internal Medicine'],
+      timezone: 'Africa/Lagos',
+      timezone_confirmed_at: nowIso(),
+      timezone_confirmation_source: 'manual',
       available_beds: 5,
       total_beds: 10,
       icu_beds_available: 2
@@ -877,10 +907,15 @@ async function createRichProviderFixture(ctx, foundation) {
   if (doctorError) throw new Error(`rich provider fixture create failed: ${doctorError.message}`);
   (doctors || []).forEach((doctor) => ctx.doctorIds.add(doctor.id));
 
-  const today = new Date().toISOString().slice(0, 10);
+  // Keep browser rehearsal schedules in a future booking window. Same-day
+  // shifts can already be over in the facility timezone by the time the
+  // fixture is exercised, which makes a healthy booking contract look empty.
+  const scheduleDate = new Date(Date.now() + 24 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 10);
   const scheduleRows = (doctors || []).slice(0, 4).map((doctor, index) => ({
     doctor_id: doctor.id,
-    date: today,
+    date: scheduleDate,
     start_time: ['07:00', '09:00', '12:00', '18:00'][index],
     end_time: ['15:00', '17:00', '20:00', '23:00'][index],
     shift_type: ['day', 'day', 'evening', 'night'][index],
@@ -1125,10 +1160,10 @@ async function run() {
     };
 
     if (PREPARE_BROWSER_FIXTURE) {
-      const richFleet = BROWSER_FIXTURE_PROFILE === 'fleet-rich'
+      const richFleet = ['fleet-rich', 'operations-rich'].includes(BROWSER_FIXTURE_PROFILE)
         ? await createRichFleetFixture(ctx, foundation)
         : [];
-      const richProviders = BROWSER_FIXTURE_PROFILE === 'provider-rich'
+      const richProviders = ['provider-rich', 'operations-rich'].includes(BROWSER_FIXTURE_PROFILE)
         ? await createRichProviderFixture(ctx, foundation)
         : { doctors: [], schedules: [] };
       let browserRequest = null;
@@ -1180,6 +1215,7 @@ async function run() {
         manifestPath,
         fixtureState: BROWSER_FIXTURE_STATE,
         fixtureProfile: BROWSER_FIXTURE_PROFILE,
+        fixtureRegion: FIXTURE_REGION,
         patientEmail: foundation.patient.email,
         driverEmail: foundation.driver.email,
         orgAdminEmail: foundation.orgAdmin.email,

@@ -214,6 +214,25 @@ test('browser fixture handoff retains only an explicitly prepared manifest graph
   assert.match(runner, /if \(!retainBrowserFixture\)/);
 });
 
+test('browser fixture can target Festac without changing production discovery contracts', () => {
+  const runner = fs.readFileSync(
+    path.resolve(
+      __dirname,
+      '..',
+      'supabase',
+      'tests',
+      'scripts',
+      'run_e2e_flow_matrix.js'
+    ),
+    'utf8'
+  );
+  assert.match(runner, /fixture-region/);
+  assert.match(runner, /Festac Care Operations Rehearsal/);
+  assert.match(runner, /Festac Town, Lagos, Nigeria/);
+  assert.match(runner, /fixtureRegion: FIXTURE_REGION/);
+  assert.match(runner, /'operations-rich'/);
+});
+
 test('browser fixture coordinator is allowlisted, RPC-owned, and manifest-tracked', () => {
   const coordinator = fs.readFileSync(
     path.resolve(
@@ -230,6 +249,7 @@ test('browser fixture coordinator is allowlisted, RPC-owned, and manifest-tracke
     assert.match(coordinator, new RegExp(`'${action}'`));
   }
   assert.match(coordinator, /registerResource/);
+  assert.match(coordinator, /const assignmentContext = graph\.request\.current_responder_assignment_id/);
   assert.match(coordinator, /approve_cash_payment/);
   assert.match(coordinator, /console_dispatch_emergency/);
   assert.match(coordinator, /responder_accept_emergency/);

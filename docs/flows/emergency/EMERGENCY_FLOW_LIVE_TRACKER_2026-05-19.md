@@ -1,7 +1,7 @@
 ---
 status: living
 owner: product
-last_updated: 2026-07-14
+last_updated: 2026-08-25
 ---
 
 # Emergency Flow Live Tracker
@@ -643,3 +643,60 @@ Production closure:
   `1.0.8`.
 
 No native build, runtime bump, or 1.0.9 backlog item was included.
+
+## Festac Disposable Rehearsal And Cash Handoff Proof - 2026-08-25
+
+The Phase 7 Festac rehearsal used exact manifest
+`flow-matrix-1787682882557-0a1e9830`, one disposable facility near Festac,
+six providers, four future doctor schedules, and six ambulances with mixed
+operational states. Real Emel Hospital UUID
+`578bdc07-8fd8-4e1e-b3ea-83be2c0a6c9a` was registered as a protected snapshot
+and remained unowned, unverified, pending, and dispatch-ineligible.
+
+### What passed
+
+- Patient booking discovered the rehearsal facility, rendered future
+  `Africa/Lagos` Emergency Medicine slots, created a canonical scheduled Visit,
+  appeared in the Console scheduled source, and reflected Console cancellation
+  back to the patient without identity drift.
+- The emergency lane passed cash creation and approval, dispatch, responder
+  acceptance, realtime ETA, arrival, patient acknowledgement, responder
+  completion, and exactly one persisted five-star rating.
+- A clean-cache replay proved the still-mounted patient web client left
+  `Waiting for approval` and entered `Assigning driver` about five seconds after
+  Console cash approval without a hard refresh.
+- The separate canonical onboarding E2E passed cold-start claim, correction,
+  ordered reviews, Console callback, App eligibility, reflection, and cleanup
+  twice.
+
+### Surgical changes
+
+1. Real cash pending state now starts the existing settlement watcher; late
+   canonical completion clears the pending overlay before tracking begins.
+2. Pre-dispatch harness telemetry includes request and assignment UUIDs only
+   when both exist, preserving the receiver's request-coupled identity law.
+3. The Festac operations-rich fixture adds explicit booking eligibility,
+   specialties, confirmed Lagos timezone, future schedules, rich providers,
+   and rich fleet under one expiring exact-run manifest.
+4. Sign-in country initialization no longer requests foreground location or
+   blocks contact input. It may refine only from already-permitted cached
+   global location.
+
+### Verification and cleanup
+
+- Focused contracts: 18/18 passed.
+- Production web export: passed, 2,833 modules.
+- Expo Doctor: 17/18; the only finding is patch-level SDK 54 drift
+  (`expo` 54.0.36 vs 54.0.37, `expo-constants` 18.0.13 vs 18.0.14, and
+  `expo-updates` 29.0.19 vs 29.0.20). Keep this as a separately verified
+  dependency-maintenance change rather than mixing it into the lifecycle fix.
+- First cleanup removed the operational graph but timed out on four disposable
+  profiles. Exact replay removed those identities; preview, second apply, and
+  final preview all proved zero residue.
+- Every cleanup pass asserted the protected Emel snapshot. No broad-match
+  cleanup, schema/migration change, Console deployment, native build, or EAS
+  update occurred.
+
+Bounded implementation conclusion: the disposable browser rehearsal and
+canonical onboarding harness work. Business outcome conclusion: real Emel
+onboarding and the physical-device Festac field run remain **not yet proved**.

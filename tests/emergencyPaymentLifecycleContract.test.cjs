@@ -661,6 +661,12 @@ assert.ok(walletProcessedAt < walletCompletedAt);
 assert.doesNotMatch(controller, /if \(initiationResult\.awaitsPaymentConfirmation\)/);
 assert.match(controller, /if \(isCardSelected\) \{/);
 assert.match(controller, /requestDemoCashAutoApproval/);
+assert.match(controller, /watchPendingSettlement\(approvalRequestId\)/);
+assert.match(
+  controller,
+  /awaitingApprovalRef\.current = false;\s*setPendingApproval\?\.\(null\);/,
+  "confirmed real cash settlement must clear the waiting overlay before tracking",
+);
 assert.match(controller, /reconcileCanonicalPaymentTotal/);
 assert.match(controller, /The provider price changed/);
 assert.match(controller, /canonicalPaymentRetryRef\.current/);

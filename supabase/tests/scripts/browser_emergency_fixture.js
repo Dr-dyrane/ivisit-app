@@ -252,6 +252,12 @@ async function main(argv = process.argv.slice(2)) {
       .single();
     if (error) throw new Error(`ambulance telemetry lookup failed: ${error.message}`);
     const sequence = Number(ambulance.telemetry_sequence || 0) + 1;
+    const assignmentContext = graph.request.current_responder_assignment_id
+      ? {
+          request_id: graph.request.id,
+          assignment_id: graph.request.current_responder_assignment_id,
+        }
+      : {};
     const client = await createAuthedClient(emailFor(manifest.runId, 'driver'), 'driver');
     result = await rpc(
       client,
@@ -259,8 +265,7 @@ async function main(argv = process.argv.slice(2)) {
       {
         p_payload: {
           ambulance_id: graph.ambulanceId,
-          request_id: graph.request.id,
-          assignment_id: graph.request.current_responder_assignment_id,
+          ...assignmentContext,
           sequence,
           observed_at: new Date().toISOString(),
           location: {

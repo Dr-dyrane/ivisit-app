@@ -45,7 +45,6 @@ export default function SmartContactInput({
     const {
         country,
         setCountry,
-        loading: countryLoading,
     } = useCountryDetection();
 
     const {
@@ -175,7 +174,7 @@ export default function SmartContactInput({
         );
     }
 
-    if (countryLoading || !country) {
+    if (!country) {
         return (
             <View className="items-center justify-center h-[80px]">
                 <ActivityIndicator color={COLORS.brandPrimary} />
