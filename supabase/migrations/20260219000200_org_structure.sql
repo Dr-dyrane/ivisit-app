@@ -209,6 +209,57 @@ CREATE INDEX IF NOT EXISTS idx_org_verification_documents_claim
 ALTER TABLE public.hospitals
 ADD CONSTRAINT location_unique UNIQUE (latitude, longitude);
 
+-- LOCATION CONTRACT: derive geometry from confirmed scalar positions.
+-- Existing public.hospitals scalar lat/lon stay the canonical owner for its map point.
+-- No widening of RLS/grants, no modification of hospital management RPC or provider discovery.
+CREATE FUNCTION public.sync_hospital_coordinates_from_lat_lon()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $function$
+BEGIN
+    -- Legacy update_hospital_by_admin SETs latitude/longitude even for unrelated edits.
+    -- Compare the actual scalar pair so those writes do not become opportunistic backfills.
+    IF TG_OP = 'UPDATE' THEN
+        IF NEW.latitude IS NOT DISTINCT FROM OLD.latitude
+           AND NEW.longitude IS NOT DISTINCT FROM OLD.longitude THEN
+            RETURN NEW;
+        END IF;
+    END IF;
+
+    IF (NEW.latitude IS NOT NULL AND NOT (NEW.latitude BETWEEN -90 AND 90))
+       OR (NEW.longitude IS NOT NULL AND NOT (NEW.longitude BETWEEN -180 AND 180)) THEN
+        RAISE EXCEPTION USING ERRCODE = '22023',
+            MESSAGE = 'Facility latitude or longitude is out of range';
+    END IF;
+
+    IF NEW.latitude IS NULL OR NEW.longitude IS NULL THEN
+        -- An insert may still provide geometry without scalar coordinates under the
+        -- historical contract; leave it alone. Clearing an existing scalar position
+        -- must clear its old point, never silently leave stale patient routing.
+        IF TG_OP = 'UPDATE' THEN
+            NEW.coordinates := NULL;
+        END IF;
+        RETURN NEW;
+    END IF;
+
+    -- PostGIS is installed in public on the verified live iVisit project.
+    -- ST_MakePoint uses x=longitude, y=latitude.
+    NEW.coordinates := public.ST_SetSRID(
+        public.ST_MakePoint(NEW.longitude, NEW.latitude), 4326
+    );
+    RETURN NEW;
+END;
+$function$;
+
+-- This is not a client-callable API. Creating the explicit trigger as schema
+-- owner still works; trigger function EXECUTE is checked on creation.
+REVOKE ALL ON FUNCTION public.sync_hospital_coordinates_from_lat_lon() FROM PUBLIC, anon, authenticated;
+
+CREATE TRIGGER sync_hospital_coordinates_from_lat_lon
+BEFORE INSERT OR UPDATE OF latitude, longitude ON public.hospitals
+FOR EACH ROW EXECUTE FUNCTION public.sync_hospital_coordinates_from_lat_lon();
+
 -- 2b. Hospital Import Logs (admin/provider operational ingest audit)
 CREATE TABLE IF NOT EXISTS public.hospital_import_logs (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -628,28 +679,27 @@ CREATE POLICY "Public read active hospital media"
 ON public.hospital_media FOR SELECT
 USING (status = 'active');
 
+-- Local review draft: hospital-owned photo activation. Apply only after authorized
+-- staging verification; no live backfill or existing media row is changed here.
+-- Existing service-role backfill/discovery writes are unaffected. Direct client
+-- media DML is revoked: authorized photo replacement uses the Edge command only.
 DROP POLICY IF EXISTS "Org Admins manage hospital media" ON public.hospital_media;
-CREATE POLICY "Org Admins manage hospital media"
-ON public.hospital_media FOR ALL
-TO authenticated
+DROP POLICY IF EXISTS "Org Admins read hospital media history" ON public.hospital_media;
+CREATE POLICY "Org Admins read hospital media history"
+ON public.hospital_media FOR SELECT TO authenticated
 USING (
     public.p_is_admin()
     OR EXISTS (
-        SELECT 1
-        FROM public.hospitals h
+        SELECT 1 FROM public.hospitals h
+        JOIN public.profiles p ON p.id = auth.uid()
         WHERE h.id = hospital_media.hospital_id
-          AND h.organization_id = public.p_get_current_org_id()
-    )
-)
-WITH CHECK (
-    public.p_is_admin()
-    OR EXISTS (
-        SELECT 1
-        FROM public.hospitals h
-        WHERE h.id = hospital_media.hospital_id
-          AND h.organization_id = public.p_get_current_org_id()
+          AND p.role = 'org_admin'
+          AND p.organization_id = h.organization_id
     )
 );
+REVOKE INSERT, UPDATE, DELETE ON public.hospital_media FROM PUBLIC, anon, authenticated;
+
+
 
 DROP TRIGGER IF EXISTS handle_hospital_media_updated_at ON public.hospital_media;
 CREATE TRIGGER handle_hospital_media_updated_at

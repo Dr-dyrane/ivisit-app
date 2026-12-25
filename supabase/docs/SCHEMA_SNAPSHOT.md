@@ -1,6 +1,6 @@
 # 📸 Schema Snapshot
 
-Generated on 7/14/2026
+Generated on 12/24/2026
 
 ## 📄 20260219000100_identity.sql
 
@@ -167,7 +167,7 @@ CREATE TABLE IF NOT EXISTS public.organizations (
     address TEXT,
     city TEXT,
     state TEXT,
-    verification_status TEXT NOT NULL DEFAULT 'pending' CHECK (verification_status IN ('pending', 'verified', 'rejected')),
+    verification_status TEXT NOT NULL DEFAULT 'pending' CHECK (verification_status IN ('pending', 'changes_requested', 'verified', 'rejected')),
     verified_at TIMESTAMPTZ,
     verified_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
     rejection_reason TEXT,
@@ -224,6 +224,26 @@ CREATE TABLE IF NOT EXISTS public.hospitals (
 );
 ```
 
+### Table: `organization_facility_claims`
+
+```sql
+CREATE TABLE IF NOT EXISTS public.organization_facility_claims (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    organization_id UUID NOT NULL REFERENCES public.organizations(id) ON DELETE CASCADE,
+    facility_id UUID NOT NULL REFERENCES public.hospitals(id) ON DELETE RESTRICT,
+    submitted_by UUID NOT NULL REFERENCES public.profiles(id) ON DELETE RESTRICT,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'changes_requested', 'approved', 'rejected', 'withdrawn')),
+    claim_note TEXT,
+    review_note TEXT,
+    reviewed_at TIMESTAMPTZ,
+    reviewed_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (organization_id, facility_id)
+);
+```
+
 ### Table: `organization_verification_documents`
 
 ```sql
@@ -231,13 +251,14 @@ CREATE TABLE IF NOT EXISTS public.organization_verification_documents (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     organization_id UUID NOT NULL REFERENCES public.organizations(id) ON DELETE CASCADE,
     facility_id UUID REFERENCES public.hospitals(id) ON DELETE SET NULL,
+    facility_claim_id UUID REFERENCES public.organization_facility_claims(id) ON DELETE SET NULL,
     uploaded_by UUID NOT NULL REFERENCES public.profiles(id) ON DELETE RESTRICT,
     document_type TEXT NOT NULL CHECK (document_type IN ('registration', 'license', 'identity', 'other')),
     storage_path TEXT NOT NULL UNIQUE,
     original_name TEXT NOT NULL,
     mime_type TEXT NOT NULL,
     size_bytes BIGINT NOT NULL CHECK (size_bytes > 0 AND size_bytes <= 10485760),
-    review_status TEXT NOT NULL DEFAULT 'pending' CHECK (review_status IN ('pending', 'accepted', 'rejected')),
+    review_status TEXT NOT NULL DEFAULT 'pending' CHECK (review_status IN ('pending', 'changes_requested', 'accepted', 'rejected')),
     reviewed_at TIMESTAMPTZ,
     reviewed_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
     rejection_reason TEXT,
@@ -457,6 +478,8 @@ CREATE TABLE IF NOT EXISTS public.emergency_requests (
     bed_number TEXT,
     bed_count TEXT,
     bed_type TEXT,
+    card_bed_hold_intent_id TEXT,
+    card_bed_hold_expires_at TIMESTAMPTZ,
     patient_snapshot JSONB DEFAULT '{}',
     shared_data_snapshot JSONB,
     communication_room_id UUID,
@@ -994,12 +1017,46 @@ CREATE TABLE IF NOT EXISTS public.documents (
     title TEXT NOT NULL,
     slug TEXT UNIQUE NOT NULL,
     description TEXT,
-    file_path TEXT,
-    tier TEXT DEFAULT 'confidential', -- 'public', 'confidential', 'restricted'
+    file_path TEXT NOT NULL,
+    tier TEXT DEFAULT 'confidential' CHECK (tier IN ('public', 'confidential', 'restricted')),
+    icon TEXT DEFAULT 'file-text',
     visibility TEXT[] DEFAULT '{admin}',
     content TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+```
+
+### Table: `access_requests`
+
+```sql
+CREATE TABLE IF NOT EXISTS public.access_requests (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    document_id UUID NOT NULL REFERENCES public.documents(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'revoked')),
+    nda_signed_at TIMESTAMPTZ,
+    signer_name TEXT,
+    signer_entity TEXT,
+    signer_title TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE (user_id, document_id)
+);
+```
+
+### Table: `document_invites`
+
+```sql
+CREATE TABLE IF NOT EXISTS public.document_invites (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    email TEXT NOT NULL,
+    document_id UUID NOT NULL REFERENCES public.documents(id) ON DELETE CASCADE,
+    token TEXT UNIQUE NOT NULL DEFAULT encode(gen_random_bytes(32), 'hex'),
+    claimed BOOLEAN DEFAULT false,
+    claimed_by UUID REFERENCES auth.users(id),
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    expires_at TIMESTAMPTZ DEFAULT (NOW() + INTERVAL '30 days')
 );
 ```
 

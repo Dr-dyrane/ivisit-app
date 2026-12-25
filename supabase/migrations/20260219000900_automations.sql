@@ -968,10 +968,13 @@ $$ LANGUAGE plpgsql SECURITY DEFINER;
 
 -- Resource sync must not depend on removed columns.
 CREATE OR REPLACE FUNCTION public.update_resource_availability()
-RETURNS TRIGGER AS $$
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+AS $function$
 DECLARE
     v_current_amb_status TEXT;
-    v_is_icu_request BOOLEAN := FALSE;
+    v_old_active boolean := false; v_new_active boolean := false;
 BEGIN
     IF TG_OP = 'UPDATE'
        AND OLD.ambulance_id IS NOT NULL
@@ -1021,56 +1024,31 @@ BEGIN
         END IF;
     END IF;
 
-    IF TG_OP = 'UPDATE' AND NEW.service_type = 'bed' THEN
-        v_is_icu_request := UPPER(COALESCE(NEW.specialty, OLD.specialty, '')) LIKE '%ICU%';
 
-        -- Handle hospital reassignment while request is still active.
-        IF OLD.hospital_id IS DISTINCT FROM NEW.hospital_id THEN
-            IF OLD.hospital_id IS NOT NULL
-               AND OLD.status IN ('in_progress', 'accepted', 'arrived') THEN
-                UPDATE public.hospitals
-                SET available_beds = COALESCE(available_beds, 0) + 1,
-                    icu_beds_available = CASE
-                        WHEN v_is_icu_request THEN COALESCE(icu_beds_available, 0) + 1
-                        ELSE COALESCE(icu_beds_available, 0)
-                    END
-                WHERE id = OLD.hospital_id;
-            END IF;
-
-            IF NEW.hospital_id IS NOT NULL
-               AND NEW.status IN ('in_progress', 'accepted', 'arrived') THEN
-                UPDATE public.hospitals
-                SET available_beds = GREATEST(0, COALESCE(available_beds, 0) - 1),
-                    icu_beds_available = CASE
-                        WHEN v_is_icu_request THEN GREATEST(0, COALESCE(icu_beds_available, 0) - 1)
-                        ELSE COALESCE(icu_beds_available, 0)
-                    END
-                WHERE id = NEW.hospital_id;
-            END IF;
-        ELSIF NEW.status IN ('in_progress', 'accepted', 'arrived')
-              AND OLD.status NOT IN ('in_progress', 'accepted', 'arrived') THEN
-            UPDATE public.hospitals
-            SET available_beds = GREATEST(0, COALESCE(available_beds, 0) - 1),
-                icu_beds_available = CASE
-                    WHEN v_is_icu_request THEN GREATEST(0, COALESCE(icu_beds_available, 0) - 1)
-                    ELSE COALESCE(icu_beds_available, 0)
-                END
-            WHERE id = NEW.hospital_id;
-        ELSIF NEW.status IN ('completed', 'cancelled')
-              AND OLD.status IN ('in_progress', 'accepted', 'arrived') THEN
-            UPDATE public.hospitals
-            SET available_beds = COALESCE(available_beds, 0) + 1,
-                icu_beds_available = CASE
-                    WHEN v_is_icu_request THEN COALESCE(icu_beds_available, 0) + 1
-                    ELSE COALESCE(icu_beds_available, 0)
-                END
-            WHERE id = NEW.hospital_id;
+    IF TG_OP = 'UPDATE' THEN
+      v_old_active := OLD.service_type = 'bed' AND (OLD.status IN ('accepted','arrived','in_progress') OR OLD.card_bed_hold_intent_id IS NOT NULL);
+      v_new_active := NEW.service_type = 'bed' AND (NEW.status IN ('accepted','arrived','in_progress') OR NEW.card_bed_hold_intent_id IS NOT NULL);
+      IF v_old_active AND (OLD.bed_type IS DISTINCT FROM NEW.bed_type OR OLD.bed_count IS DISTINCT FROM NEW.bed_count OR
+         OLD.service_type IS DISTINCT FROM NEW.service_type OR (OLD.bed_type IS NULL AND OLD.specialty IS DISTINCT FROM NEW.specialty)) THEN
+        RAISE EXCEPTION 'ACTIVE_BED_IDENTITY_IMMUTABLE';
+      END IF;
+      IF v_old_active OR v_new_active THEN
+        IF (v_old_active AND OLD.hospital_id IS NULL) OR (v_new_active AND NEW.hospital_id IS NULL) THEN RAISE EXCEPTION 'ACTIVE_BED_HOSPITAL_REQUIRED'; END IF;
+        -- Same lock order for cross-hospital transfer; failed reserve rolls back release.
+        PERFORM id FROM public.hospitals WHERE id IN (OLD.hospital_id, NEW.hospital_id) ORDER BY id FOR UPDATE;
+        IF v_old_active AND (NOT v_new_active OR OLD.hospital_id IS DISTINCT FROM NEW.hospital_id) THEN
+          PERFORM public.apply_bed_inventory_delta(OLD.hospital_id,public.resolve_bed_request_category(OLD.bed_type,OLD.specialty),public.resolve_bed_request_quantity(OLD.bed_count),true);
         END IF;
+        IF v_new_active AND (NOT v_old_active OR OLD.hospital_id IS DISTINCT FROM NEW.hospital_id) THEN
+          PERFORM public.apply_bed_inventory_delta(NEW.hospital_id,public.resolve_bed_request_category(NEW.bed_type,NEW.specialty),public.resolve_bed_request_quantity(NEW.bed_count),false);
+        END IF;
+      END IF;
+    ELSIF NEW.service_type='bed' AND NEW.status IN ('accepted','arrived','in_progress') THEN
+      PERFORM public.apply_bed_inventory_delta(NEW.hospital_id,public.resolve_bed_request_category(NEW.bed_type,NEW.specialty),public.resolve_bed_request_quantity(NEW.bed_count),false);
     END IF;
-
     RETURN NEW;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$function$;
 
 DROP TRIGGER IF EXISTS on_emergency_start_dispatch ON public.emergency_requests;
 CREATE TRIGGER on_emergency_start_dispatch
@@ -1598,3 +1576,39 @@ BEGIN
     END IF;
 END
 $$;
+
+
+-- Bed reservation guards and provider reconciliation
+CREATE OR REPLACE FUNCTION public.guard_active_bed_request_delete()
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path=public AS $$
+BEGIN
+  IF OLD.service_type='bed' AND (OLD.status IN ('accepted','arrived','in_progress') OR OLD.card_bed_hold_intent_id IS NOT NULL) THEN
+    RAISE EXCEPTION 'ACTIVE_BED_REQUEST_MUST_BE_CLOSED';
+  END IF;
+  RETURN OLD;
+END $$;
+
+CREATE OR REPLACE FUNCTION public.enqueue_card_bed_reconciliation()
+RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path=public AS $$
+DECLARE v_url text;v_secret text;v_request bigint;
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM public.emergency_requests
+        WHERE card_bed_hold_intent_id IS NOT NULL AND service_type='bed'
+          AND (status IN ('cancelled','payment_declined') OR
+               (status='pending_approval' AND card_bed_hold_expires_at<=now()))) THEN
+        RETURN NULL;
+    END IF;
+    SELECT decrypted_secret INTO v_url FROM vault.decrypted_secrets WHERE name='ivisit_bed_reconciliation_url';
+    SELECT decrypted_secret INTO v_secret FROM vault.decrypted_secrets WHERE name='ivisit_bed_reconciliation_secret';
+    IF nullif(v_url,'') IS NULL OR nullif(v_secret,'') IS NULL THEN RAISE EXCEPTION 'BED_RECONCILIATION_NOT_CONFIGURED'; END IF;
+    SELECT net.http_post(url=>v_url,headers=>jsonb_build_object('Authorization','Bearer '||v_secret,'Content-Type','application/json'),body=>'{}'::jsonb,timeout_milliseconds=>30000) INTO v_request;
+    RETURN v_request;
+END $$;
+REVOKE ALL ON FUNCTION public.guard_active_bed_request_delete() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.enqueue_card_bed_reconciliation() FROM PUBLIC,anon,authenticated,service_role;
+DROP TRIGGER IF EXISTS guard_hospital_bed_capacity ON public.hospitals;
+CREATE TRIGGER guard_hospital_bed_capacity BEFORE UPDATE ON public.hospitals FOR EACH ROW EXECUTE FUNCTION public.guard_hospital_bed_capacity();
+CREATE TRIGGER guard_active_bed_request_delete BEFORE DELETE ON public.emergency_requests FOR EACH ROW EXECUTE FUNCTION public.guard_active_bed_request_delete();
+
+-- Enable after configuring the dedicated worker endpoint and matching Vault secret.
+-- SELECT cron.schedule('ivisit-reconcile-card-beds','* * * * *','SELECT public.enqueue_card_bed_reconciliation();');

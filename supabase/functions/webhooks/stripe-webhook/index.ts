@@ -3,7 +3,8 @@ import Stripe from "https://esm.sh/stripe@12.0.0?target=deno";
 import { jsonResponse, optionsResponse } from "../../_shared/http/cors.ts";
 import { isOptionsRequest } from "../../_shared/http/request.ts";
 import { createServiceClient } from "../../_shared/supabase/clients.ts";
-import { constructStripeWebhookEvent } from "../../_shared/payments/stripe.ts";
+import { constructStripeWebhookEvent, createStripeClient } from "../../_shared/payments/stripe.ts";
+import { reconcileCardBed } from "../../_shared/payments/cardBedReconciliation.ts";
 
 type SupabaseAdmin = ReturnType<typeof createServiceClient>;
 type JsonObject = Record<string, unknown>;
@@ -265,11 +266,15 @@ serve(async (req) => {
                         },
                     );
 
-                    assertRpcSuccess(
-                        "complete_card_payment",
-                        finalizeResult,
-                        finalizeError,
-                    );
+                    const ruling = asJsonObject(finalizeResult);
+                    if (!finalizeError && ruling.requires_refund === true) {
+                        const result = await reconcileCardBed(serviceClient, createStripeClient(), paymentIntent.id);
+                        if (result.state !== "refunded" && result.state !== "settled") {
+                            throw new Error("Card-bed reconciliation remains pending");
+                        }
+                    } else {
+                        assertRpcSuccess("complete_card_payment", finalizeResult, finalizeError);
+                    }
                 }
                 break;
             }
@@ -282,7 +287,7 @@ serve(async (req) => {
                     serviceClient,
                     paymentIntent.id,
                 );
-                if (existingPayment.status === "completed") {
+                if (existingPayment.status === "completed" || existingPayment.status === "refunded") {
                     console.log(
                         `Ignoring stale failure for completed payment ${existingPayment.id}`,
                     );
@@ -309,6 +314,29 @@ serve(async (req) => {
                         );
                     }
                 } else {
+                    // A card failure event can be delivered after a successful retry.
+                    // Only bed holds use the new reconciliation path; preserve legacy services.
+                    const { data: request, error: requestError } = await serviceClient
+                        .from("emergency_requests")
+                        .select("service_type,card_bed_hold_intent_id")
+                        .eq("id", existingPayment.emergency_request_id)
+                        .maybeSingle();
+                    if (requestError || !request) throw new Error("Could not verify emergency payment association");
+                    const heldBed = request.service_type === "bed" && request.card_bed_hold_intent_id === paymentIntent.id;
+                    if (heldBed) {
+                        const current = await createStripeClient().paymentIntents.retrieve(paymentIntent.id);
+                        if (current.status === "succeeded") {
+                            const { data: result, error: settlementError } = await serviceClient.rpc("complete_card_payment", {
+                                p_payment_intent_id: current.id, p_provider_response: current, p_fee_amount: null,
+                            });
+                            if (!settlementError && asJsonObject(result).requires_refund === true) {
+                                const reconciled = await reconcileCardBed(serviceClient, createStripeClient(), current.id);
+                                if (reconciled.state !== "refunded" && reconciled.state !== "settled") throw new Error("Card-bed reconciliation remains pending");
+                            } else assertRpcSuccess("complete_card_payment", result, settlementError);
+                            break;
+                        }
+                        if (current.status === "processing" || current.status === "requires_capture") break;
+                    }
                     const failureMessage =
                         paymentIntent.last_payment_error?.message ||
                         paymentIntent.last_payment_error?.code ||
@@ -324,6 +352,10 @@ serve(async (req) => {
                     );
 
                     assertRpcSuccess("fail_card_payment", failResult, failError);
+                    // For a held bed, the service-only claim is eligible after failure.
+                    // It is a no-op for other emergencies. Provider cancellation is
+                    // authoritative; a still-processing charge keeps the bed held.
+                    if (heldBed) await reconcileCardBed(serviceClient, createStripeClient(), paymentIntent.id);
                 }
                 break;
             }

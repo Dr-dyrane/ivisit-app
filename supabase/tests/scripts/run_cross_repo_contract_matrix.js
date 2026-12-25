@@ -969,35 +969,20 @@ function extractArgKeysFromBlock(argBlock) {
 }
 
 function resolveRpcArgKeysFromTypes(rpcName, typeFiles) {
-  const escaped = rpcName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const oneLinePattern = new RegExp(`${escaped}\\s*:\\s*\\{\\s*Args:\\s*\\{([^}]*)\\}`, 'm');
-  const multiLinePattern = new RegExp(
-    `${escaped}\\s*:\\s*\\{[\\s\\S]*?Args:\\s*(never|\\{[\\s\\S]*?\\})[\\s\\S]*?Returns\\s*:`,
+  if (!/^\w+$/.test(rpcName)) return [];
+  // Generated types represent no-argument RPCs as never or Record<PropertyKey, never>.
+  // Match Args immediately inside this RPC; never scan into the next definition.
+  const pattern = new RegExp(
+    '^\\s*' + rpcName + '\\s*:\\s*\\{\\s*Args:\\s*(never\\b|Record\\s*<\\s*PropertyKey\\s*,\\s*never\\s*>|\\{[^}]*\\})',
     'm'
   );
-
-  for (const typeFile of typeFiles) {
-    const { content } = typeFile;
-
-    const oneLineMatch = oneLinePattern.exec(content);
-    if (oneLineMatch) {
-      return extractArgKeysFromBlock(oneLineMatch[1] || '');
-    }
-
-    const multiLineMatch = multiLinePattern.exec(content);
-    if (multiLineMatch) {
-      const raw = (multiLineMatch[1] || '').trim();
-      if (/^never$/i.test(raw)) return [];
-      const block = raw.startsWith('{') && raw.endsWith('}')
-        ? raw.slice(1, -1)
-        : raw;
-      const keys = extractArgKeysFromBlock(block);
-      if (keys.length > 0 || /^never$/i.test(raw)) {
-        return keys;
-      }
-    }
+  for (const { content } of typeFiles) {
+    const match = pattern.exec(content);
+    if (!match) continue;
+    const raw = match[1].trim();
+    if (/^never$|^Record\s*</i.test(raw)) return [];
+    return extractArgKeysFromBlock(raw.slice(1, -1));
   }
-
   return [];
 }
 

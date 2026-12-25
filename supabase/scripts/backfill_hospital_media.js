@@ -441,7 +441,7 @@ const shouldRefreshHospital = (hospital) => {
 
 const upsertPrimaryMedia = async (hospital, candidate, apply) => {
 	const hospitalId = toText(hospital?.id, "");
-	if (!hospitalId || !candidate) return { action: "skip" };
+	if (!hospitalId || !candidate || hospital?.image_source === "hospital_upload") return { action: "skip" };
 
 	const metadata = candidate?.metadata || {};
 	const proxyUrl = buildHospitalMediaUrl(hospitalId);
@@ -483,6 +483,7 @@ const upsertPrimaryMedia = async (hospital, candidate, apply) => {
 		.update({ is_primary: false, status: "archived", updated_at: nowIso() })
 		.eq("hospital_id", hospitalId)
 		.eq("media_role", "hero")
+		.neq("source_type", "hospital_upload")
 		.eq("is_primary", true)
 		.eq("status", "active");
 	if (archiveError) throw archiveError;
@@ -499,7 +500,7 @@ const upsertPrimaryMedia = async (hospital, candidate, apply) => {
 			image_attribution_text: row.attribution_text || null,
 			image_synced_at: nowIso(),
 		})
-		.eq("id", hospitalId);
+		.eq("id", hospitalId).or("image_source.is.null,image_source.neq.hospital_upload");
 	if (hospitalError) throw hospitalError;
 
 	return {

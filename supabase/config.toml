@@ -439,6 +439,13 @@ enabled = true
 verify_jwt = false
 entrypoint = "./functions/hospital-media/index.ts"
 
+[functions.hospital-media-upload]
+enabled = true
+# Validate the individual bearer token with Auth inside the handler, including
+# on deployments using asymmetric JWT signing keys.
+verify_jwt = false
+entrypoint = "./functions/hospital-media-upload/index.ts"
+
 [functions.billing-quote]
 enabled = true
 verify_jwt = true
@@ -463,3 +470,8 @@ entrypoint = "./functions/payments/create-payout/index.ts"
 enabled = true
 verify_jwt = false
 entrypoint = "./functions/webhooks/stripe-webhook/index.ts"
+
+[functions.reconcile-card-beds]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/payments/reconcile-card-beds/index.ts"

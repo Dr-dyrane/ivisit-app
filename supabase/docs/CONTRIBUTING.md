@@ -53,6 +53,10 @@ Migration workflow, service patterns, and scalability rules for both codebases.
 > - Collision-safe display ID allocation `20260715012000` was integrated into `0000_infra`; its guarded one-time reconciliation repaired 12 labels that resolved to deleted entities without changing application rows.
 > - All three temporary deployment versions were verified live, removed, and repaired as reverted.
 
+> **Absorbed deployment (December 2026):** 20261224223000 hospital category, pricing and card-hold contract was verified live, absorbed into Logistics, Emergency Logic, Automations and Core RPCs, then repaired as reverted. See [decision and release record](HOSPITAL_BED_CONTRACT_2026-12-24.md).
+
+> **Absorbed deployment (December 2026):** 20261225005000 hospital media and location contract was deployed and verified, absorbed into Organization Structure and Core RPCs. See [decision and release record](HOSPITAL_MEDIA_LOCATION_CONTRACT_2026-12-24.md).
+
 Deployment SQL may be emitted temporarily to apply an already-reviewed pillar delta to a live database. It is not permanent migration history. Once the live contract passes, absorb the final SQL into the pillars, delete the deployment file, repair its version as reverted, and rerun the linked contract and cleanup gates.
 
 ### Example

@@ -6,6 +6,7 @@ import {
 import { corsHeaders, jsonResponse } from "../_shared/http/cors.ts";
 import { isMethod, isOptionsRequest } from "../_shared/http/request.ts";
 import { createServiceClient } from "../_shared/supabase/clients.ts";
+import { absoluteMediaUrl, orderedHeroMedia, preferredNonProviderImage } from "./selection.ts";
 
 const mediaCorsHeaders = {
   ...corsHeaders,
@@ -65,7 +66,7 @@ Deno.serve(async (req) => {
     if (hospitalId) {
       const { data, error } = await supabase
         .from("hospitals")
-        .select("id,name,place_id,image")
+        .select("id,name,place_id,image,image_source")
         .eq("id", hospitalId)
         .maybeSingle();
       if (error) throw error;
@@ -73,7 +74,7 @@ Deno.serve(async (req) => {
     } else {
       const { data, error } = await supabase
         .from("hospitals")
-        .select("id,name,place_id,image")
+        .select("id,name,place_id,image,image_source")
         .eq("place_id", placeId)
         .maybeSingle();
       if (error) throw error;
@@ -102,65 +103,60 @@ Deno.serve(async (req) => {
         headers: {
           ...mediaCorsHeaders,
           Location: fallbackUrl,
-          "Cache-Control": providerPhotoUrl ? "no-store" : "public, max-age=3600, stale-while-revalidate=86400",
+          "Cache-Control": "no-store",
         },
       });
     }
 
     const { data: mediaRows, error: mediaError } = await supabase
       .from("hospital_media")
-      .select("remote_url,source_type,status,is_primary,confidence,provider_photo_ref,metadata")
+      .select("remote_url,source_type,status,is_primary,confidence,provider_photo_ref,metadata,media_role")
       .eq("hospital_id", hospital.id)
+      .eq("media_role", "hero")
       .eq("status", "active")
       .order("is_primary", { ascending: false })
-      .order("confidence", { ascending: false })
-      .limit(1);
+      .order("confidence", { ascending: false });
 
     if (mediaError) throw mediaError;
+    const candidates = orderedHeroMedia(mediaRows || []);
+    const preferred = preferredNonProviderImage(candidates, hospital);
+    let imageUrl = preferred;
 
-    const primaryMedia = Array.isArray(mediaRows) && mediaRows.length > 0 ? mediaRows[0] : null;
-    const remoteUrl = toText(primaryMedia?.remote_url);
-    const providerPhotoName =
-      toText(primaryMedia?.metadata?.google_photo_name) ||
-      toText(primaryMedia?.provider_photo_ref);
-    let providerPhotoUrl = "";
-    if (
-      primaryMedia?.source_type === "provider_photo" &&
-      providerPhotoName &&
-      googleApiKey
-    ) {
-      providerPhotoUrl = await fetchGoogleProviderPhotoByNameUrl({
-        photoName: providerPhotoName,
-        apiKey: googleApiKey,
-      });
+    if (!imageUrl) {
+      const providerMedia = candidates.find((row) => row.source_type === "provider_photo");
+      const providerPhotoName =
+        toText(providerMedia?.metadata?.google_photo_name) ||
+        toText(providerMedia?.provider_photo_ref);
+      let providerPhotoUrl = "";
+      if (providerPhotoName && googleApiKey) {
+        providerPhotoUrl = await fetchGoogleProviderPhotoByNameUrl({
+          photoName: providerPhotoName,
+          apiKey: googleApiKey,
+        });
+      }
+      if (!providerPhotoUrl && hospital?.place_id && googleApiKey) {
+        providerPhotoUrl = await fetchGoogleProviderPhotoUrl({
+          placeId: hospital.place_id,
+          apiKey: googleApiKey,
+        });
+      }
+      imageUrl =
+        absoluteMediaUrl(providerPhotoUrl) ||
+        absoluteMediaUrl(providerMedia?.remote_url) ||
+        candidates.map((row) => absoluteMediaUrl(row.remote_url)).find(Boolean) ||
+        absoluteMediaUrl(hospital?.image) ||
+        pickFallback(toText(hospital?.place_id, toText(hospital?.id, hospital?.name || "hospital")));
     }
-    if (!providerPhotoUrl && hospital?.place_id && googleApiKey) {
-      providerPhotoUrl = await fetchGoogleProviderPhotoUrl({
-        placeId: hospital.place_id,
-        apiKey: googleApiKey,
-      });
-    }
-    const hospitalImage = toText(hospital?.image);
-    const imageUrl =
-      providerPhotoUrl && isAbsoluteUrl(providerPhotoUrl)
-        ? providerPhotoUrl
-        : remoteUrl && isAbsoluteUrl(remoteUrl)
-        ? remoteUrl
-        : hospitalImage &&
-            isAbsoluteUrl(hospitalImage) &&
-            !hospitalImage.includes("/functions/v1/hospital-media")
-          ? hospitalImage
-          : pickFallback(toText(hospital?.place_id, toText(hospital?.id, hospital?.name || "hospital")));
 
     return new Response(null, {
       status: 302,
       headers: {
         ...mediaCorsHeaders,
         Location: imageUrl,
-        "Cache-Control":
-          primaryMedia?.source_type === "provider_photo"
-            ? "no-store"
-            : "public, max-age=3600, stale-while-revalidate=86400",
+        // Stable legacy/place_id links must not cache a former hero. The
+        // versioned canonical upload URL is refreshed with the hospital record.
+        // Storage objects themselves are content-addressed and immutable.
+        "Cache-Control": "no-store",
       },
     });
   } catch (error) {

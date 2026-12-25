@@ -83,6 +83,8 @@ CREATE TABLE IF NOT EXISTS public.emergency_requests (
     bed_number TEXT,
     bed_count TEXT,
     bed_type TEXT,
+    card_bed_hold_intent_id TEXT,
+    card_bed_hold_expires_at TIMESTAMPTZ,
     patient_snapshot JSONB DEFAULT '{}',
     shared_data_snapshot JSONB,
     communication_room_id UUID,

@@ -283,6 +283,9 @@ CREATE OR REPLACE FUNCTION public.update_hospital_by_admin(target_hospital_id UU
 RETURNS JSONB AS $$
 DECLARE
     v_features TEXT[];
+    v_h public.hospitals%ROWTYPE;
+    v_b jsonb;
+    v_projected jsonb; v_key text; v_value jsonb; v_category text; v_count integer;
     v_specialties TEXT[];
     v_service_types TEXT[];
     v_actor_role TEXT;
@@ -359,6 +362,42 @@ BEGIN
         THEN (SELECT COALESCE(array_agg(x), '{}') FROM jsonb_array_elements_text(payload->'service_types') t(x))
         ELSE NULL END;
 
+    IF payload ?| ARRAY['available_beds','icu_beds_available','total_beds','bed_availability'] THEN
+        SELECT * INTO v_h FROM public.hospitals WHERE id=target_hospital_id FOR UPDATE;
+        IF payload ? 'bed_availability' THEN
+            IF jsonb_typeof(payload->'bed_availability') IS DISTINCT FROM 'object' THEN RAISE EXCEPTION 'INVALID_BED_AVAILABILITY'; END IF;
+            v_b:=jsonb_build_object('available_beds',coalesce(nullif(payload->>'available_beds','')::int,v_h.available_beds),
+                'icu_beds_available',coalesce(nullif(payload->>'icu_beds_available','')::int,v_h.icu_beds_available),
+                'total_beds',coalesce(nullif(payload->>'total_beds','')::int,v_h.total_beds),'bed_availability',payload->'bed_availability');
+            v_projected:=public.project_hospital_bed_availability((v_b->>'available_beds')::int,(v_b->>'icu_beds_available')::int,v_b->'bed_availability');
+            IF coalesce((v_projected->>'icu')::int,0) IS DISTINCT FROM (v_b->>'icu_beds_available')::int
+                OR (SELECT coalesce(sum(value::int),0) FROM jsonb_each_text(v_projected)) IS DISTINCT FROM (v_b->>'available_beds')::int THEN
+                RAISE EXCEPTION 'BED_CATEGORY_ALLOCATION_REQUIRED';
+            END IF;
+            FOR v_key,v_value IN SELECT key,value FROM jsonb_each(v_b->'bed_availability') LOOP
+                IF v_key IN ('available','total','occupied','capacity','utilization','last_updated','updated_at','timestamp') THEN CONTINUE; END IF;
+                v_count:=public.read_bed_availability_count(v_value);
+                IF v_count IS NULL THEN CONTINUE; END IF;
+                v_category:=CASE WHEN v_key='peds' THEN 'pediatric' ELSE public.normalize_bed_category_key(v_key) END;
+                IF public.resolve_bed_snapshot_key(v_b->'bed_availability',v_category) IS DISTINCT FROM v_key
+                   OR v_count IS DISTINCT FROM coalesce((v_projected->>v_category)::int,0) THEN
+                    RAISE EXCEPTION 'BED_CATEGORY_ALLOCATION_REQUIRED';
+                END IF;
+            END LOOP;
+            v_b:=jsonb_set(v_b,'{bed_availability}',public.write_bed_snapshot_count(public.write_bed_snapshot_count(v_b->'bed_availability','available',(v_b->>'available_beds')::int),'total',(v_b->>'total_beds')::int));
+        ELSE
+            v_b:=public.adjust_hospital_bed_availability(v_h.available_beds,v_h.icu_beds_available,v_h.total_beds,v_h.bed_availability,
+                nullif(payload->>'available_beds','')::int,nullif(payload->>'icu_beds_available','')::int,nullif(payload->>'total_beds','')::int);
+        END IF;
+    END IF;
+    -- Explicit confirmed address + full scalar pair can also repair its own
+    -- legacy missing map point. Unrelated or partial edits never backfill.
+    IF payload->>'address' IS NOT NULL AND payload->>'latitude' IS NOT NULL AND payload->>'longitude' IS NOT NULL
+       AND (NOT ((payload->>'latitude')::FLOAT BETWEEN -90 AND 90)
+         OR NOT ((payload->>'longitude')::FLOAT BETWEEN -180 AND 180)) THEN
+        RAISE EXCEPTION USING ERRCODE='22023', MESSAGE='Facility latitude or longitude is out of range';
+    END IF;
+
     UPDATE public.hospitals
     SET
         name = COALESCE(payload->>'name', name),
@@ -368,6 +407,9 @@ BEGIN
         type = COALESCE(payload->>'type', type),
         latitude = COALESCE((payload->>'latitude')::FLOAT, latitude),
         longitude = COALESCE((payload->>'longitude')::FLOAT, longitude),
+        coordinates = CASE WHEN payload->>'address' IS NOT NULL AND payload->>'latitude' IS NOT NULL AND payload->>'longitude' IS NOT NULL
+            THEN public.ST_SetSRID(public.ST_MakePoint((payload->>'longitude')::FLOAT, (payload->>'latitude')::FLOAT), 4326)
+            ELSE coordinates END,
         
         verified = CASE
             WHEN v_is_platform_admin THEN COALESCE((payload->>'verified')::BOOLEAN, verified)
@@ -382,10 +424,10 @@ BEGIN
         
         wait_time = COALESCE(payload->>'wait_time', wait_time),
         price_range = COALESCE(payload->>'price_range', price_range),
-        available_beds = COALESCE(NULLIF(payload->>'available_beds', '')::INT, available_beds),
-        icu_beds_available = COALESCE(NULLIF(payload->>'icu_beds_available', '')::INT, icu_beds_available),
-        total_beds = COALESCE(NULLIF(payload->>'total_beds', '')::INT, total_beds),
-        bed_availability = COALESCE(payload->'bed_availability', bed_availability),
+        available_beds = COALESCE((v_b->>'available_beds')::INT, available_beds),
+        icu_beds_available = COALESCE((v_b->>'icu_beds_available')::INT, icu_beds_available),
+        total_beds = COALESCE((v_b->>'total_beds')::INT, total_beds),
+        bed_availability = COALESCE(v_b->'bed_availability', bed_availability),
         ambulances_count = COALESCE((payload->>'ambulances_count')::INT, ambulances_count),
         emergency_level = COALESCE(payload->>'emergency_level', emergency_level),
         image = COALESCE(payload->>'image', image),
@@ -5500,11 +5542,11 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
-CREATE OR REPLACE FUNCTION public.approve_cash_payment(
-    p_payment_id UUID,
-    p_request_id UUID
-)
-RETURNS JSONB AS $$
+CREATE OR REPLACE FUNCTION public.approve_cash_payment(p_payment_id uuid, p_request_id uuid)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+AS $function$
 DECLARE
     v_actor_id UUID := auth.uid();
     v_actor_role TEXT;
@@ -5574,7 +5616,7 @@ BEGIN
         FROM public.profiles
         WHERE id = v_actor_id;
 
-        IF v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
+        IF v_actor_role IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
             RAISE EXCEPTION 'Unauthorized: insufficient role for cash approval';
         END IF;
 
@@ -5793,7 +5835,7 @@ BEGIN
         'responder_vehicle_plate', v_responder_vehicle_plate
     );
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$function$;
 
 CREATE OR REPLACE FUNCTION public.decline_cash_payment(
     p_payment_id UUID,
@@ -9733,3 +9775,149 @@ $$;
 REVOKE ALL ON FUNCTION public.claim_document_invite(TEXT) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.claim_document_invite(TEXT) TO authenticated, service_role;
 -- END DATA_ROOM_INVITE_RPC
+
+REVOKE ALL ON FUNCTION public.update_hospital_by_admin(UUID, JSONB) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.update_hospital_by_admin(UUID, JSONB) TO authenticated, service_role;
+
+-- Hospital-owned hero upload contract (2026-12-24).
+CREATE OR REPLACE FUNCTION public.activate_hospital_hero_upload(
+    p_actor_id UUID,
+    p_hospital_id UUID,
+    p_expected_image TEXT,
+    p_object_path TEXT,
+    p_remote_url TEXT,
+    p_canonical_image TEXT,
+    p_mime_type TEXT,
+    p_byte_size INTEGER
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO pg_catalog, public
+AS $$
+DECLARE
+    v_actor_role TEXT;
+    v_actor_org UUID;
+    v_hospital public.hospitals%ROWTYPE;
+    v_active public.hospital_media%ROWTYPE;
+    v_when TIMESTAMPTZ := now();
+BEGIN
+    -- Service-only command, invoked after Auth getUser(token) and Storage upload;
+    -- independently recheck operator authority and lock the target hospital.
+    SELECT role, organization_id INTO v_actor_role, v_actor_org
+    FROM public.profiles WHERE id = p_actor_id FOR SHARE;
+    IF v_actor_role IS NULL OR v_actor_role NOT IN ('admin', 'org_admin') THEN
+        RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+    END IF;
+    SELECT * INTO v_hospital FROM public.hospitals WHERE id = p_hospital_id FOR UPDATE;
+    IF NOT FOUND OR (v_actor_role = 'org_admin' AND
+        (v_actor_org IS NULL OR v_hospital.organization_id IS DISTINCT FROM v_actor_org)) THEN
+        RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+    END IF;
+
+    -- The service controls the route/path. No arbitrary client URLs and no
+    -- uploader-owned paths. Confirm an already-stored immutable object.
+    IF p_object_path IS NULL OR p_object_path !~ (
+        '^hospital-media/' || p_hospital_id::text || '/[0-9a-f]{64}\.(jpg|png|webp)$')
+       OR p_mime_type IS NULL OR p_mime_type NOT IN ('image/jpeg', 'image/png', 'image/webp')
+       OR (p_mime_type = 'image/jpeg' AND p_object_path !~ '\.jpg$')
+       OR (p_mime_type = 'image/png' AND p_object_path !~ '\.png$')
+       OR (p_mime_type = 'image/webp' AND p_object_path !~ '\.webp$')
+       OR p_byte_size IS NULL OR p_byte_size < 1 OR p_byte_size > 5242880
+       OR p_remote_url IS NULL OR p_remote_url !~ '^https?://[^/]+/storage/v1/object/public/images/'
+       OR right(p_remote_url, length('/storage/v1/object/public/images/' || p_object_path))
+            <> '/storage/v1/object/public/images/' || p_object_path
+       OR p_canonical_image IS NULL OR p_canonical_image !~ (
+            '^https?://[^/]+/functions/v1/hospital-media\?hospital_id=' ||
+             p_hospital_id::text || '&v=[0-9a-f-]{36}$')
+       OR split_part(p_remote_url, '/', 3) <> split_part(p_canonical_image, '/', 3) THEN
+        RAISE EXCEPTION 'Invalid hospital media input' USING ERRCODE = '22023';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM storage.objects o
+        WHERE o.bucket_id = 'images' AND o.name = p_object_path
+          AND o.metadata->>'size' = p_byte_size::text
+          AND o.metadata->>'mimetype' = p_mime_type
+    ) THEN
+        RAISE EXCEPTION 'Stored photo is unavailable' USING ERRCODE = '22023';
+    END IF;
+
+    SELECT * INTO v_active FROM public.hospital_media
+    WHERE hospital_id = p_hospital_id AND media_role = 'hero'
+      AND is_primary AND status = 'active' FOR UPDATE;
+
+    -- Same image is idempotent, even when the first successful response was
+    -- lost. Different-image stale requests fail, preserving a newer choice.
+    IF v_active.source_type = 'hospital_upload' AND v_active.remote_url = p_remote_url
+       AND v_hospital.image_source = 'hospital_upload'
+       AND v_hospital.image = v_active.metadata->>'canonical_image' THEN
+        RETURN jsonb_build_object('success', true, 'id', p_hospital_id,
+            'image', v_hospital.image, 'image_source', v_hospital.image_source,
+            'image_confidence', v_hospital.image_confidence,
+            'image_synced_at', v_hospital.image_synced_at);
+    END IF;
+    IF nullif(v_hospital.image, '') IS DISTINCT FROM nullif(p_expected_image, '') THEN
+        RAISE EXCEPTION 'Photo changed. Refresh and try again.' USING ERRCODE = '40001';
+    END IF;
+
+    UPDATE public.hospital_media SET status = 'archived', is_primary = false
+    WHERE hospital_id = p_hospital_id AND media_role = 'hero' AND status = 'active'
+      AND (is_primary OR source_type = 'hospital_upload');
+
+    INSERT INTO public.hospital_media (
+        hospital_id, media_role, source_type, source_provider, remote_url,
+        attribution_text, attribution_required, confidence, is_primary, status, metadata
+    ) VALUES (
+        p_hospital_id, 'hero', 'hospital_upload', 'ivisit', p_remote_url,
+        NULL, false, 1, true, 'active',
+        jsonb_build_object('object_path', p_object_path, 'canonical_image', p_canonical_image,
+                           'mime_type', p_mime_type, 'byte_size', p_byte_size)
+    );
+
+    UPDATE public.hospitals SET
+        image = p_canonical_image, image_source = 'hospital_upload',
+        image_confidence = 1, image_attribution_text = NULL,
+        image_synced_at = v_when, updated_at = v_when
+    WHERE id = p_hospital_id;
+
+    RETURN jsonb_build_object('success', true, 'id', p_hospital_id,
+        'image', p_canonical_image, 'image_source', 'hospital_upload',
+        'image_confidence', 1, 'image_synced_at', v_when);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.activate_hospital_hero_upload(UUID,UUID,TEXT,TEXT,TEXT,TEXT,TEXT,INTEGER) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.activate_hospital_hero_upload(UUID,UUID,TEXT,TEXT,TEXT,TEXT,TEXT,INTEGER) TO service_role;
+
+-- Do not let a stale legacy hospital update (or provider refresh) replace a
+-- newly managed hero with a raw URL. Ordinary non-media updates remain valid.
+CREATE OR REPLACE FUNCTION public.guard_managed_hospital_hero()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO pg_catalog, public
+AS $$
+DECLARE
+    v_media public.hospital_media%ROWTYPE;
+BEGIN
+    SELECT * INTO v_media FROM public.hospital_media
+    WHERE hospital_id = NEW.id AND media_role = 'hero' AND status = 'active'
+      AND is_primary AND source_type = 'hospital_upload'
+      AND metadata->>'canonical_image' IS NOT NULL;
+    IF FOUND AND (
+       NEW.image IS DISTINCT FROM v_media.metadata->>'canonical_image'
+       OR NEW.image_source IS DISTINCT FROM 'hospital_upload'
+       OR NEW.image_confidence IS DISTINCT FROM v_media.confidence
+       OR NEW.image_attribution_text IS NOT NULL
+    ) THEN
+        RAISE EXCEPTION 'Use the hospital photo action to replace the managed image.'
+          USING ERRCODE = '22023';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.guard_managed_hospital_hero() FROM PUBLIC, anon, authenticated;
+DROP TRIGGER IF EXISTS guard_managed_hospital_hero ON public.hospitals;
+CREATE TRIGGER guard_managed_hospital_hero
+BEFORE UPDATE OF image, image_source, image_confidence, image_attribution_text ON public.hospitals
+FOR EACH ROW EXECUTE FUNCTION public.guard_managed_hospital_hero();

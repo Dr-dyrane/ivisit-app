@@ -1,6 +1,348 @@
 -- 🛰️ Module 08: Emergency Logic (Fluid Edition)
 -- Atomic operations for emergency lifecycles
 
+-- Bed category accounting and payment reservation helpers
+CREATE OR REPLACE FUNCTION public.normalize_bed_category_key(v text)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE
+AS $function$
+ SELECT CASE lower(btrim(coalesce(v,'')))
+ WHEN 'general' THEN 'standard' WHEN 'ward' THEN 'standard' WHEN 'shared' THEN 'standard' WHEN 'standard_bed' THEN 'standard'
+ WHEN 'vip' THEN 'private' WHEN 'private_room' THEN 'private' WHEN 'suite' THEN 'private'
+ WHEN 'critical' THEN 'icu' WHEN 'critical_care' THEN 'icu' WHEN 'intensive_care' THEN 'icu'
+ ELSE lower(btrim(coalesce(v,''))) END
+$function$;
+
+CREATE OR REPLACE FUNCTION public.read_bed_availability_count(v jsonb)
+ RETURNS integer
+ LANGUAGE plpgsql
+ IMMUTABLE
+AS $function$
+DECLARE k text; t text; n numeric;
+BEGIN
+ IF v IS NULL OR v='null'::jsonb OR v='""'::jsonb THEN RETURN NULL; END IF;
+ IF jsonb_typeof(v)='object' THEN
+  FOREACH k IN ARRAY ARRAY['available','count','beds','units','value'] LOOP
+    n:=public.read_bed_availability_count(v->k);
+    IF n IS NOT NULL THEN RETURN n::integer; END IF;
+  END LOOP;
+  RETURN NULL;
+ END IF;
+ IF jsonb_typeof(v) NOT IN ('number','string') THEN RETURN NULL; END IF;
+ t:=btrim(v#>>'{}');
+ IF t='' THEN RETURN 0; END IF;
+ IF t !~ '^[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$' THEN RETURN NULL; END IF;
+ n:=greatest(0,round(t::numeric));
+ IF n>2147483647 THEN RAISE EXCEPTION 'INVALID_BED_COUNT'; END IF;
+ RETURN n::integer;
+END $function$;
+
+CREATE OR REPLACE FUNCTION public.project_hospital_bed_availability(a integer, i integer, s jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ IMMUTABLE
+AS $function$
+DECLARE remaining integer; total integer; result jsonb:='{}'; k text; cat text; v jsonb; n integer; chosen text;
+BEGIN
+ IF s IS NULL OR jsonb_typeof(s)<>'object' THEN s:='{}'; END IF;
+ total:=coalesce(greatest(a,0),0);
+ IF a IS NULL THEN total:=coalesce(public.read_bed_availability_count(s->'available'),0); END IF;
+ remaining:=total;
+ FOREACH cat IN ARRAY ARRAY['icu','private','maternity','pediatric','isolation','standard'] LOOP
+  chosen:=CASE 
+   WHEN s->cat IS NOT NULL AND s->cat<>'null'::jsonb THEN cat
+   WHEN cat='private' AND s->'vip' IS NOT NULL AND s->'vip'<>'null'::jsonb THEN 'vip'
+   WHEN cat='pediatric' AND s->'peds' IS NOT NULL AND s->'peds'<>'null'::jsonb THEN 'peds'
+   WHEN cat='standard' AND s->'general' IS NOT NULL AND s->'general'<>'null'::jsonb THEN 'general'
+   WHEN cat='standard' AND s->'ward' IS NOT NULL AND s->'ward'<>'null'::jsonb THEN 'ward'
+   ELSE NULL END;
+  n:=public.read_bed_availability_count(s->chosen);
+  IF cat='icu' AND n IS NULL THEN n:=coalesce(greatest(i,0),0); END IF;
+  IF cat='standard' AND n IS NULL THEN n:=remaining; END IF;
+  n:=least(remaining,coalesce(n,0));
+  IF n>0 THEN result:=result||jsonb_build_object(cat,n); END IF;
+  remaining:=remaining-n;
+ END LOOP;
+ -- JSONB order is the input order the patient receives except numeric JS keys;
+ -- support both by explicitly sorting array-index-like keys first.
+ FOR k,v IN SELECT key,value FROM jsonb_each(s)
+  ORDER BY CASE WHEN key ~ '^(0|[1-9][0-9]{0,9})$' THEN CASE WHEN key::numeric<4294967295 THEN 0 ELSE 1 END ELSE 1 END,
+   CASE WHEN key ~ '^(0|[1-9][0-9]{0,9})$' THEN CASE WHEN key::numeric<4294967295 THEN key::numeric END END,
+   octet_length(key),key COLLATE "C"
+ LOOP
+  cat:=public.normalize_bed_category_key(k);
+  IF remaining<=0 THEN EXIT; END IF;
+  IF cat='' OR result ? cat OR cat IN ('available','total','occupied','capacity','utilization','last_updated','updated_at','timestamp') THEN CONTINUE; END IF;
+  n:=least(remaining,coalesce(public.read_bed_availability_count(v),0));
+  IF n>0 THEN result:=result||jsonb_build_object(cat,n);remaining:=remaining-n; END IF;
+ END LOOP;
+ IF result='{}'::jsonb AND total>0 THEN result:=jsonb_build_object('standard',total);END IF;
+ RETURN result;
+END $function$;
+
+CREATE OR REPLACE FUNCTION public.write_bed_snapshot_count(v jsonb, k text, n integer)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ IMMUTABLE
+AS $function$
+DECLARE entry jsonb; count_key text;
+BEGIN
+ IF k IS NULL THEN RETURN v; END IF;
+ entry:=v->k;
+ IF jsonb_typeof(entry)='object' THEN
+  SELECT x INTO count_key FROM unnest(ARRAY['available','count','beds','units','value']) x WHERE public.read_bed_availability_count(entry->x) IS NOT NULL LIMIT 1;
+  RETURN jsonb_set(v,ARRAY[k],jsonb_set(entry,ARRAY[coalesce(count_key,'available')],to_jsonb(n),true),true);
+ END IF;
+ RETURN jsonb_set(v,ARRAY[k],to_jsonb(n),true);
+END $function$;
+
+CREATE OR REPLACE FUNCTION public.resolve_bed_snapshot_key(s jsonb, c text)
+ RETURNS text
+ LANGUAGE plpgsql
+ IMMUTABLE
+AS $function$
+DECLARE k text; keys text[];
+BEGIN
+ IF jsonb_typeof(s) IS DISTINCT FROM 'object' THEN RETURN NULL; END IF;
+ SELECT array_agg(key ORDER BY key) INTO keys FROM jsonb_each(s)
+ WHERE (public.normalize_bed_category_key(key)=c OR (c='pediatric' AND key='peds'))
+   AND key NOT IN ('available','total','occupied','capacity','utilization','last_updated','updated_at','timestamp')
+   AND public.read_bed_availability_count(value) IS NOT NULL;
+ IF coalesce(cardinality(keys),0)>1 THEN RAISE EXCEPTION 'AMBIGUOUS_BED_BUCKET'; END IF;
+ RETURN keys[1];
+END $function$;
+
+CREATE OR REPLACE FUNCTION public.apply_bed_inventory_delta(hid uuid, c text, q integer, release boolean DEFAULT false)
+ RETURNS void
+ LANGUAGE plpgsql
+AS $function$
+DECLARE h public.hospitals%ROWTYPE; snap jsonb; chosen text; available int; icu int; room_count int; before_p jsonb; expected jsonb; new_count int;
+BEGIN
+ IF q<=0 THEN RAISE EXCEPTION 'INVALID_BED_QUANTITY'; END IF;
+ SELECT * INTO h FROM public.hospitals WHERE id=hid FOR UPDATE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'UNKNOWN_HOSPITAL'; END IF;
+ snap:=coalesce(h.bed_availability,'{}');
+ available:=coalesce(h.available_beds,0);
+ before_p:=public.project_hospital_bed_availability(h.available_beds,h.icu_beds_available,snap);
+ room_count:=coalesce((before_p->>c)::int,0);
+ icu:=coalesce((before_p->>'icu')::int,0);
+ chosen:=public.resolve_bed_snapshot_key(snap,c);
+ IF chosen IS NOT NULL AND public.read_bed_availability_count(snap->chosen) IS DISTINCT FROM room_count THEN
+   RAISE EXCEPTION 'BED_CAPACITY_RECONCILIATION_REQUIRED';
+ END IF;
+ IF c NOT IN ('standard','icu') AND chosen IS NULL THEN RAISE EXCEPTION 'BED_BUCKET_MISSING'; END IF;
+ IF release THEN
+   IF available+q>h.total_beds THEN RAISE EXCEPTION 'BED_CAPACITY_RECONCILIATION_REQUIRED'; END IF;
+   available:=available+q; new_count:=room_count+q;
+ ELSE
+   IF h.status<>'available' OR available<q THEN RAISE EXCEPTION 'BED_CAPACITY_EXHAUSTED'; END IF;
+   IF room_count<q THEN RAISE EXCEPTION 'BED_CATEGORY_EXHAUSTED'; END IF;
+   available:=available-q; new_count:=room_count-q;
+ END IF;
+ IF c='icu' THEN icu:=new_count; END IF;
+ -- Preserve the exact snapshot entry and its metadata. Implicit standard/ICU
+ -- becomes explicit only when there is no named entry.
+ chosen:=coalesce(chosen,c);
+ snap:=public.write_bed_snapshot_count(snap,chosen,new_count);
+ snap:=public.write_bed_snapshot_count(snap,'available',available);
+ snap:=public.write_bed_snapshot_count(snap,'total',h.total_beds);
+ expected:=(before_p-c)||CASE WHEN new_count>0 THEN jsonb_build_object(c,new_count) ELSE '{}'::jsonb END;
+ IF public.project_hospital_bed_availability(available,icu,snap) IS DISTINCT FROM expected THEN
+    RAISE EXCEPTION 'BED_CAPACITY_RECONCILIATION_REQUIRED';
+ END IF;
+ UPDATE public.hospitals SET available_beds=available,icu_beds_available=icu,bed_availability=snap,last_availability_update=now() WHERE id=hid;
+END $function$;
+
+CREATE OR REPLACE FUNCTION public.resolve_bed_request_category(t text, s text)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE
+AS $function$ SELECT CASE
+ WHEN nullif(btrim(t),'') IS NULL THEN CASE WHEN upper(coalesce(s,'')) LIKE '%ICU%' THEN 'icu' ELSE 'standard' END
+ WHEN lower(btrim(t)) IN ('icu','icu bed','intensive care') THEN 'icu'
+ WHEN lower(btrim(t)) IN ('standard','general','ward','standard bed') THEN 'standard'
+ WHEN lower(btrim(t)) IN ('private','vip') THEN 'private'
+ WHEN lower(btrim(t)) IN ('pediatric','peds') THEN 'pediatric'
+ ELSE public.normalize_bed_category_key(t) END $function$;
+
+CREATE OR REPLACE FUNCTION public.resolve_bed_request_quantity(v text)
+ RETURNS integer
+ LANGUAGE plpgsql
+ IMMUTABLE
+AS $function$ BEGIN
+ IF v IS NULL THEN RETURN 1; END IF;
+ IF v !~ '^[1-9][0-9]{0,5}$' THEN RAISE EXCEPTION 'INVALID_BED_QUANTITY'; END IF;
+ RETURN v::int; END $function$;
+
+CREATE OR REPLACE FUNCTION public.guard_hospital_bed_capacity()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+DECLARE reserved integer; cat text; k text;
+BEGIN
+ IF NEW.available_beds IS NOT DISTINCT FROM OLD.available_beds AND NEW.icu_beds_available IS NOT DISTINCT FROM OLD.icu_beds_available AND NEW.total_beds IS NOT DISTINCT FROM OLD.total_beds AND NEW.bed_availability IS NOT DISTINCT FROM OLD.bed_availability THEN RETURN NEW; END IF;
+ IF NEW.available_beds IS NULL OR NEW.total_beds IS NULL OR NEW.icu_beds_available IS NULL OR NEW.available_beds<0 OR NEW.icu_beds_available<0 OR NEW.icu_beds_available>NEW.available_beds THEN RAISE EXCEPTION 'INVALID_BED_AVAILABILITY'; END IF;
+ SELECT coalesce(sum(public.resolve_bed_request_quantity(e.bed_count)),0) INTO reserved
+ FROM public.emergency_requests e WHERE e.hospital_id=NEW.id AND e.service_type='bed'
+ AND (e.status IN ('accepted','arrived','in_progress') OR e.card_bed_hold_intent_id IS NOT NULL);
+ IF NEW.total_beds < NEW.available_beds + reserved THEN RAISE EXCEPTION 'BED_TOTAL_BELOW_RESERVATIONS'; END IF;
+ FOR cat IN SELECT DISTINCT public.resolve_bed_request_category(e.bed_type,e.specialty) FROM public.emergency_requests e WHERE e.hospital_id=NEW.id AND e.service_type='bed'
+ AND (e.status IN ('accepted','arrived','in_progress') OR e.card_bed_hold_intent_id IS NOT NULL) LOOP
+  
+  k:=public.resolve_bed_snapshot_key(OLD.bed_availability,cat);
+  IF (k IS NULL AND cat NOT IN ('standard','icu')) OR (k IS NOT NULL AND public.resolve_bed_snapshot_key(NEW.bed_availability,cat) IS DISTINCT FROM k) THEN RAISE EXCEPTION 'BED_RESERVED_CATEGORY_IMMUTABLE'; END IF;
+ END LOOP;
+ RETURN NEW;
+END $function$;
+
+CREATE OR REPLACE FUNCTION public.resolve_bed_category_quote(hid uuid, cat text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+DECLARE h public.hospitals%ROWTYPE; p public.room_pricing%ROWTYPE; v numeric; v_source text; k text; raw text; v_row uuid;
+BEGIN
+ SELECT * INTO h FROM public.hospitals WHERE id=hid;
+ IF NOT FOUND THEN RAISE EXCEPTION 'UNKNOWN_HOSPITAL'; END IF;
+ FOREACH k IN ARRAY ARRAY['price','base_price','price_per_night'] LOOP
+  raw:=h.bed_availability->cat->>k;
+  IF raw ~ '^[0-9]+(.[0-9]+)?$' THEN v:=raw::numeric;v_source:='hospital_room_snapshot';EXIT; END IF;
+ END LOOP;
+ IF v IS NULL THEN
+  SELECT * INTO p FROM public.room_pricing WHERE (hospital_id=hid OR hospital_id IS NULL) AND
+    CASE WHEN lower(btrim(room_type)) IN ('general','ward','shared','standard_bed') THEN 'standard'
+    WHEN lower(btrim(room_type)) IN ('vip','private_room','suite') THEN 'private'
+    WHEN lower(btrim(room_type)) IN ('critical','critical_care','intensive_care') THEN 'icu'
+    ELSE lower(btrim(room_type)) END = cat
+    AND price_per_night>=0
+    ORDER BY CASE WHEN hospital_id=hid THEN 0 ELSE 1 END,room_type,updated_at DESC NULLS LAST,created_at DESC,id LIMIT 1;
+  IF FOUND THEN v:=p.price_per_night;v_row:=p.id;v_source:=CASE WHEN p.hospital_id IS NULL THEN 'global_room_pricing' ELSE 'hospital_room_pricing' END; END IF;
+ END IF;
+ IF v IS NULL AND h.base_price IS NOT NULL AND h.base_price>=0 THEN v:=h.base_price;v_source:='hospital_base_price_fallback';END IF;
+ IF v IS NULL THEN RAISE EXCEPTION 'ROOM_PRICE_UNAVAILABLE'; END IF;
+ RETURN jsonb_build_object('total_cost',round(v,2),'base_cost',v,'distance_surcharge',0,'currency','USD','pricing_service_type','bed','pricing_resolved_service_type','bed','pricing_source',v_source,'pricing_is_fallback',v_source IN ('global_room_pricing','hospital_base_price_fallback'),'pricing_row_id',v_row,'bed_type',cat);
+END $function$;
+
+CREATE OR REPLACE FUNCTION public.hold_card_bed(p_payment_intent_id text)
+ RETURNS boolean
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+DECLARE p payments%ROWTYPE; r emergency_requests%ROWTYPE;
+BEGIN
+ IF coalesce(current_setting('request.jwt.claims',true),'{}')::jsonb->>'role' IS DISTINCT FROM 'service_role' THEN RAISE EXCEPTION 'Unauthorized'; END IF;
+ SELECT * INTO p FROM payments WHERE stripe_payment_intent_id=p_payment_intent_id FOR UPDATE;
+ IF NOT FOUND OR p.payment_method IS DISTINCT FROM 'card' OR p.status IS DISTINCT FROM 'pending' THEN RAISE EXCEPTION 'INVALID_CARD_HOLD'; END IF;
+ SELECT * INTO r FROM emergency_requests WHERE id=p.emergency_request_id FOR UPDATE;
+ IF NOT FOUND OR r.payment_id IS DISTINCT FROM p.id OR r.status IS DISTINCT FROM 'pending_approval' OR r.payment_status IS DISTINCT FROM 'pending' THEN RAISE EXCEPTION 'INVALID_CARD_HOLD'; END IF;
+ IF r.service_type IS DISTINCT FROM 'bed' THEN RETURN true; END IF;
+ IF r.card_bed_hold_intent_id=p_payment_intent_id THEN IF r.card_bed_hold_expires_at<=now() THEN RAISE EXCEPTION 'CARD_HOLD_EXPIRED'; END IF; RETURN true; END IF;
+ IF r.card_bed_hold_intent_id IS NOT NULL THEN RAISE EXCEPTION 'CARD_HOLD_CONFLICT'; END IF;
+ UPDATE emergency_requests SET card_bed_hold_intent_id=p_payment_intent_id,card_bed_hold_expires_at=now()+interval '15 minutes' WHERE id=r.id;
+ RETURN true;
+END $function$;
+
+CREATE OR REPLACE FUNCTION public.release_cancelled_card_bed_hold(pi text, proof jsonb)
+ RETURNS boolean
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+DECLARE p payments%ROWTYPE; r emergency_requests%ROWTYPE;
+BEGIN
+ IF coalesce(current_setting('request.jwt.claims',true),'{}')::jsonb->>'role' IS DISTINCT FROM 'service_role' THEN RAISE EXCEPTION 'Unauthorized'; END IF;
+ SELECT * INTO p FROM payments WHERE stripe_payment_intent_id=pi FOR UPDATE;
+ IF NOT FOUND OR p.status='completed' THEN RAISE EXCEPTION 'INVALID_CARD_RELEASE'; END IF;
+ SELECT * INTO r FROM emergency_requests WHERE id=p.emergency_request_id FOR UPDATE;
+ IF NOT FOUND OR r.payment_id IS DISTINCT FROM p.id OR r.status NOT IN ('cancelled','payment_declined') THEN RAISE EXCEPTION 'INVALID_CARD_RELEASE'; END IF;
+ IF proof->>'id' IS DISTINCT FROM pi AND proof->>'payment_intent' IS DISTINCT FROM pi THEN RAISE EXCEPTION 'INVALID_PROVIDER_PROOF'; END IF;
+ IF proof->>'status' IS DISTINCT FROM 'canceled' AND NOT (coalesce(proof->>'object','')='refund' AND coalesce(proof->>'status','')='succeeded' AND coalesce(proof->>'amount','')=(round(p.amount*100)::bigint)::text AND proof->>'payment_intent'=pi) THEN RAISE EXCEPTION 'INVALID_PROVIDER_PROOF'; END IF;
+ UPDATE payments SET status=CASE WHEN proof->>'object'='refund' THEN 'refunded' ELSE 'failed' END,provider_response=proof WHERE id=p.id;
+ UPDATE emergency_requests SET card_bed_hold_intent_id=NULL,card_bed_hold_expires_at=NULL,payment_status=CASE WHEN proof->>'object'='refund' THEN 'refunded' ELSE 'failed' END WHERE id=r.id AND card_bed_hold_intent_id=pi;
+ RETURN true;
+END $function$;
+
+CREATE OR REPLACE FUNCTION public.claim_card_bed_reconciliation(pi text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+DECLARE p payments%ROWTYPE; r emergency_requests%ROWTYPE;
+BEGIN
+ IF coalesce(current_setting('request.jwt.claims',true),'{}')::jsonb->>'role' IS DISTINCT FROM 'service_role' THEN RAISE EXCEPTION 'Unauthorized'; END IF;
+ SELECT * INTO p FROM payments WHERE stripe_payment_intent_id=pi FOR UPDATE;
+ IF NOT FOUND OR p.payment_method IS DISTINCT FROM 'card' OR p.status IN ('completed','refunded') THEN RETURN jsonb_build_object('eligible',false); END IF;
+ SELECT * INTO r FROM emergency_requests WHERE id=p.emergency_request_id FOR UPDATE;
+ IF NOT FOUND OR r.payment_id IS DISTINCT FROM p.id OR r.service_type IS DISTINCT FROM 'bed' OR r.card_bed_hold_intent_id IS DISTINCT FROM pi THEN RETURN jsonb_build_object('eligible',false); END IF;
+ IF r.status='pending_approval' THEN
+   IF r.card_bed_hold_expires_at IS NULL OR r.card_bed_hold_expires_at>now() THEN RETURN jsonb_build_object('eligible',false); END IF;
+   PERFORM public.set_emergency_transition_context('card_bed_reconciliation','checkout_expired',NULL,'service_role',jsonb_build_object('payment_id',p.id),true);
+   UPDATE emergency_requests SET status='cancelled',updated_at=now() WHERE id=r.id;
+ ELSIF r.status NOT IN ('cancelled','payment_declined') THEN RETURN jsonb_build_object('eligible',false);
+ END IF;
+ RETURN jsonb_build_object('eligible',true,'paymentId',p.id,'requestId',r.id,'userId',p.user_id,'organizationId',p.organization_id,'amount',round(p.amount*100)::bigint,'currency',lower(p.currency));
+END $function$;
+
+CREATE OR REPLACE FUNCTION public.list_card_bed_reconciliations(p_limit integer DEFAULT 25)
+RETURNS TABLE(intent_id text) LANGUAGE plpgsql SECURITY DEFINER SET search_path=public AS $$
+BEGIN
+  IF coalesce(nullif(current_setting('request.jwt.claims',true),''),'{}')::jsonb->>'role' IS DISTINCT FROM 'service_role' THEN
+    RAISE EXCEPTION 'Unauthorized';
+  END IF;
+  RETURN QUERY SELECT e.card_bed_hold_intent_id
+  FROM public.emergency_requests e
+  WHERE e.service_type='bed' AND e.card_bed_hold_intent_id IS NOT NULL
+    AND (e.status IN ('cancelled','payment_declined') OR
+        (e.status='pending_approval' AND e.card_bed_hold_expires_at<=now()))
+  ORDER BY e.card_bed_hold_expires_at,e.id LIMIT least(greatest(coalesce(p_limit,25),1),100);
+END $$;
+
+CREATE FUNCTION public.adjust_hospital_bed_availability(a integer,i integer,t integer,s jsonb,na integer,ni integer,nt integer) RETURNS jsonb
+LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+ oldp jsonb; expected jsonb; snap jsonb; newa integer; newi integer; newt integer; standard integer; rest integer; sk text; ik text; k text; v jsonb;
+BEGIN
+ oldp:=project_hospital_bed_availability(a,i,s);
+ snap:=coalesce(s,'{}');
+ newa:=coalesce(na,a,0);newi:=coalesce(ni,(oldp->>'icu')::integer,0);newt:=coalesce(nt,t,newa);
+ IF newa<0 OR newi<0 OR newt<newa OR newi>newa THEN RAISE EXCEPTION 'INVALID_BED_AVAILABILITY'; END IF;
+ -- Only projected, explicitly configured sibling counts are retained. Legacy aggregate-only adjustment
+ -- changes standard free stock, never repartitions ICU/private/custom stock silently.
+ SELECT coalesce(sum(value::integer),0) INTO rest FROM jsonb_each_text(oldp) WHERE key NOT IN ('standard','icu');
+ standard:=newa-newi-rest;
+ IF standard<0 THEN RAISE EXCEPTION 'BED_CATEGORY_ALLOCATION_REQUIRED'; END IF;
+ sk:=CASE WHEN snap ? 'standard' THEN 'standard' WHEN snap ? 'general' THEN 'general' WHEN snap ? 'ward' THEN 'ward' ELSE 'standard' END;
+ ik:='icu';
+ snap:=write_bed_snapshot_count(snap,sk,standard);
+ snap:=write_bed_snapshot_count(snap,ik,newi);
+ snap:=write_bed_snapshot_count(snap,'available',newa);
+ snap:=write_bed_snapshot_count(snap,'total',newt);
+ expected:=
+ (oldp - 'standard' - 'icu') ||
+ CASE WHEN standard>0 THEN jsonb_build_object('standard',standard) ELSE '{}'::jsonb END ||
+ CASE WHEN newi>0 THEN jsonb_build_object('icu',newi) ELSE '{}'::jsonb END;
+ IF project_hospital_bed_availability(newa,newi,snap) IS DISTINCT FROM expected THEN RAISE EXCEPTION 'BED_CATEGORY_ALLOCATION_REQUIRED'; END IF;
+ RETURN jsonb_build_object('available_beds',newa,'icu_beds_available',newi,'total_beds',newt,'bed_availability',snap);
+END $$;
+
+REVOKE ALL ON FUNCTION public.hold_card_bed(text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.hold_card_bed(text) TO service_role;
+REVOKE ALL ON FUNCTION public.release_cancelled_card_bed_hold(text,jsonb) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.release_cancelled_card_bed_hold(text,jsonb) TO service_role;
+REVOKE ALL ON FUNCTION public.claim_card_bed_reconciliation(text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.claim_card_bed_reconciliation(text) TO service_role;
+REVOKE ALL ON FUNCTION public.apply_bed_inventory_delta(uuid,text,integer,boolean) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.resolve_bed_category_quote(uuid,text) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.guard_hospital_bed_capacity() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.list_card_bed_reconciliations(integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.list_card_bed_reconciliations(integer) TO service_role;
+
 -- AMBULANCE DISPATCH RPC FUNCTIONS
 -- Part of Master System Improvement Plan - Phase 1 Critical Emergency Flow Fixes
 
@@ -803,11 +1145,12 @@ GRANT EXECUTE ON FUNCTION public.check_patient_cash_eligibility(TEXT, UUID, TEXT
 TO authenticated, service_role;
 
 -- 🛠️ ATOMIC: Create Emergency with Integrated Payment (Fluid v4)
-CREATE OR REPLACE FUNCTION public.create_emergency_v4(
-    p_user_id UUID,
-    p_request_data JSONB,
-    p_payment_data JSONB DEFAULT NULL
-) RETURNS JSONB AS $$
+CREATE OR REPLACE FUNCTION public.create_emergency_v4(p_user_id uuid, p_request_data jsonb, p_payment_data jsonb DEFAULT NULL::jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
 DECLARE
     v_actor_id UUID := auth.uid();
     v_actor_role TEXT;
@@ -842,6 +1185,11 @@ BEGIN
 
     IF v_service_type NOT IN ('ambulance', 'bed') THEN
         RAISE EXCEPTION 'Unsupported emergency service type';
+    END IF;
+
+    IF v_service_type = 'bed' THEN
+        -- Validate the existing patient quantity contract before creating a request or payment.
+        PERFORM public.resolve_bed_request_quantity(NULLIF(BTRIM(p_request_data->>'bed_count'), ''));
     END IF;
 
     IF p_payment_data IS NULL OR v_payment_method NOT IN ('cash', 'card', 'wallet') THEN
@@ -936,6 +1284,14 @@ BEGIN
             0
         )
     );
+    IF v_service_type='bed' AND nullif(btrim(p_request_data->>'bed_type'),'') IS NOT NULL THEN
+      v_pricing:=public.resolve_bed_category_quote(v_hospital_id,public.resolve_bed_request_category(p_request_data->>'bed_type',p_request_data->>'specialty'));
+      -- No client amount is authoritative. Reject stale cash quote before request creation.
+      IF v_payment_method='cash' AND nullif(p_payment_data->>'total_amount','') IS NOT NULL AND
+         abs((p_payment_data->>'total_amount')::numeric-(v_pricing->>'total_cost')::numeric) > 0.009 THEN
+        RAISE EXCEPTION 'BED_PRICE_CHANGED';
+      END IF;
+    END IF;
     v_total_amount := NULLIF(v_pricing->>'total_cost', '')::NUMERIC;
     IF v_total_amount IS NULL OR v_total_amount < 0 THEN
         RAISE EXCEPTION 'Could not resolve canonical emergency price';
@@ -971,11 +1327,11 @@ BEGIN
     -- 3. Create the Emergency Request
     INSERT INTO public.emergency_requests (
         user_id, hospital_id, service_type, hospital_name, specialty,
-        ambulance_type, bed_number, patient_location, patient_snapshot, status, total_cost, payment_status
+        ambulance_type, bed_number, bed_type, bed_count, patient_location, patient_snapshot, status, total_cost, payment_status
     ) VALUES (
         p_user_id, v_hospital_id, v_service_type,
         p_request_data->>'hospital_name', p_request_data->>'specialty',
-        p_request_data->>'ambulance_type', p_request_data->>'bed_number', v_patient_location,
+        p_request_data->>'ambulance_type', p_request_data->>'bed_number', CASE WHEN v_service_type = 'bed' THEN NULLIF(BTRIM(p_request_data->>'bed_type'), '') END, CASE WHEN v_service_type = 'bed' THEN NULLIF(BTRIM(p_request_data->>'bed_count'), '') END, v_patient_location,
         p_request_data->'patient_snapshot',
         v_request_status,
         COALESCE(v_total_amount, 0),
@@ -1079,7 +1435,7 @@ BEGIN
         'currency', 'USD'
     );
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+$function$;
 
 -- 🛠️ Stripe webhook finalize card payment after confirmation
 -- BEGIN EMERGENCY_PAYMENT_RELEASE_GATE
@@ -1177,18 +1533,18 @@ GRANT EXECUTE ON FUNCTION public.emergency_dispatch_payment_snapshot(UUID)
     TO service_role;
 -- END EMERGENCY_PAYMENT_RELEASE_GATE
 
-CREATE OR REPLACE FUNCTION public.complete_card_payment(
-    p_payment_intent_id TEXT,
-    p_provider_response JSONB DEFAULT '{}'::JSONB,
-    p_fee_amount NUMERIC DEFAULT NULL
-) RETURNS JSONB AS $$
+CREATE OR REPLACE FUNCTION public.complete_card_payment(p_payment_intent_id text, p_provider_response jsonb DEFAULT '{}'::jsonb, p_fee_amount numeric DEFAULT NULL::numeric)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+AS $function$
 DECLARE
     v_claims JSONB := COALESCE(NULLIF(current_setting('request.jwt.claims', true), ''), '{}')::JSONB;
     v_is_service_role BOOLEAN := COALESCE(v_claims->>'role', '') = 'service_role';
     v_payment RECORD;
     v_request_status TEXT := NULL;
     v_request_payment_status TEXT := NULL;
-    v_request_payment_id UUID := NULL;
+    v_request_payment_id UUID := NULL; v_request_hold TEXT := NULL; v_request_service TEXT := NULL;
     v_effective_fee_amount NUMERIC := 0;
 BEGIN
     IF NOT v_is_service_role THEN
@@ -1214,8 +1570,8 @@ BEGIN
     END IF;
 
     IF v_payment.emergency_request_id IS NOT NULL THEN
-        SELECT request.status, request.payment_status, request.payment_id
-        INTO v_request_status, v_request_payment_status, v_request_payment_id
+        SELECT request.status, request.payment_status, request.payment_id, request.card_bed_hold_intent_id, request.service_type
+        INTO v_request_status, v_request_payment_status, v_request_payment_id, v_request_hold, v_request_service
         FROM public.emergency_requests request
         WHERE request.id = v_payment.emergency_request_id
         FOR UPDATE;
@@ -1238,6 +1594,27 @@ BEGIN
         );
     END IF;
 
+    IF v_payment.status = 'refunded' THEN
+        RETURN jsonb_build_object('success',true,'already_refunded',true,'payment_id',v_payment.id);
+    END IF;
+    IF v_request_service='bed' THEN
+        IF v_request_hold IS DISTINCT FROM p_payment_intent_id THEN
+            RETURN jsonb_build_object('success',false,'error','BED_CARD_HOLD_REQUIRED');
+        END IF;
+        IF p_provider_response->>'id' IS DISTINCT FROM p_payment_intent_id
+           OR p_provider_response->>'status' IS DISTINCT FROM 'succeeded'
+           OR p_provider_response->>'amount_received' IS DISTINCT FROM round(v_payment.amount*100)::bigint::text
+           OR lower(p_provider_response->>'currency') IS DISTINCT FROM lower(v_payment.currency)
+           OR p_provider_response->'metadata'->>'payment_id' IS DISTINCT FROM v_payment.id::text
+           OR p_provider_response->'metadata'->>'emergency_request_id' IS DISTINCT FROM v_payment.emergency_request_id::text
+           OR p_provider_response->'metadata'->>'user_id' IS DISTINCT FROM v_payment.user_id::text
+           OR p_provider_response->'metadata'->>'organization_id' IS DISTINCT FROM v_payment.organization_id::text THEN
+            RETURN jsonb_build_object('success',false,'error','BED_CARD_PROVIDER_PROOF_REQUIRED');
+        END IF;
+        IF v_request_status IN ('cancelled','payment_declined') THEN
+            RETURN jsonb_build_object('success',false,'requires_refund',true,'payment_id',v_payment.id,'request_id',v_payment.emergency_request_id);
+        END IF;
+    END IF;
     v_effective_fee_amount := COALESCE(
         p_fee_amount,
         NULLIF(v_payment.ivisit_fee_amount, 0),
@@ -1282,6 +1659,7 @@ BEGIN
                     ELSE status
                 END,
                 payment_status = 'completed',
+                card_bed_hold_intent_id = NULL, card_bed_hold_expires_at = NULL,
                 updated_at = NOW()
             WHERE id = v_payment.emergency_request_id
             RETURNING status INTO v_request_status;
@@ -1297,7 +1675,7 @@ BEGIN
         'fee_amount', v_effective_fee_amount
     );
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$function$;
 
 REVOKE ALL ON FUNCTION public.get_available_ambulances(UUID, INTEGER, TEXT)
     FROM PUBLIC, anon;
@@ -1357,7 +1735,7 @@ BEGIN
         END IF;
     END IF;
 
-    IF COALESCE(v_payment.status, '') = 'completed' THEN
+    IF COALESCE(v_payment.status, '') IN ('completed','refunded') THEN
         RETURN jsonb_build_object(
             'success', true,
             'payment_id', v_payment.id,
@@ -1427,8 +1805,11 @@ END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
 -- 🛠️ ATOMIC: Approve Cash Payment
-CREATE OR REPLACE FUNCTION public.approve_cash_payment(p_payment_id UUID, p_request_id UUID)
-RETURNS JSONB AS $$
+CREATE OR REPLACE FUNCTION public.approve_cash_payment(p_payment_id uuid, p_request_id uuid)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+AS $function$
 DECLARE
     v_actor_id UUID := auth.uid();
     v_actor_role TEXT;
@@ -1443,7 +1824,8 @@ DECLARE
     v_org_wallet_id UUID;
     v_org_balance NUMERIC;
     v_platform_wallet_id UUID;
-    v_patient_wallet_id UUID;
+    v_org_ledger_id UUID;
+    v_platform_ledger_id UUID;
     v_fee_amount NUMERIC;
     v_fee_percentage NUMERIC;
     v_assigned_ambulance_id UUID;
@@ -1452,22 +1834,18 @@ DECLARE
     v_responder_vehicle_type TEXT;
     v_responder_vehicle_plate TEXT;
 BEGIN
-    PERFORM set_config('ivisit.allow_emergency_status_write', '1', true);
-
-    -- 1. Verify Payment/Request Integrity + lock target rows
     SELECT
         p.*,
         NULLIF((p.metadata->>'fee_amount')::NUMERIC, 0) AS calculated_fee,
         NULLIF((p.metadata->>'fee')::NUMERIC, 0) AS legacy_calculated_fee
-    INTO v_payment 
-    FROM public.payments p 
+    INTO v_payment
+    FROM public.payments p
     WHERE p.id = p_payment_id
-      AND p.status = 'pending'
       AND p.emergency_request_id = p_request_id
     FOR UPDATE;
-    
+
     IF v_payment.id IS NULL THEN
-        RETURN jsonb_build_object('success', false, 'error', 'Pending payment/request pair not found');
+        RETURN jsonb_build_object('success', false, 'error', 'Payment/request pair not found');
     END IF;
 
     IF COALESCE(v_payment.payment_method, '') <> 'cash' THEN
@@ -1485,11 +1863,53 @@ BEGIN
         RETURN jsonb_build_object('success', false, 'error', 'Emergency request not found');
     END IF;
 
+    v_request_status := public.canonicalize_emergency_status(v_request_status, v_request_status);
+
     IF v_payment.organization_id IS DISTINCT FROM v_request_org_id THEN
         RETURN jsonb_build_object('success', false, 'error', 'Payment/request organization mismatch');
     END IF;
 
-    IF v_request_status NOT IN ('pending_approval', 'pending') THEN
+    IF NOT v_is_service_role THEN
+        IF v_actor_id IS NULL THEN
+            RAISE EXCEPTION 'Unauthorized';
+        END IF;
+
+        SELECT role, organization_id
+        INTO v_actor_role, v_actor_org_id
+        FROM public.profiles
+        WHERE id = v_actor_id;
+
+        IF v_actor_role IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
+            RAISE EXCEPTION 'Unauthorized: insufficient role for cash approval';
+        END IF;
+
+        IF v_actor_role IN ('org_admin', 'dispatcher') THEN
+            IF v_actor_org_id IS NULL OR v_actor_org_id IS DISTINCT FROM v_request_org_id THEN
+                RAISE EXCEPTION 'Unauthorized: request outside actor organization';
+            END IF;
+        END IF;
+    END IF;
+
+    IF COALESCE(v_payment.status, '') = 'completed'
+       AND COALESCE(v_request_payment_status, '') IN ('paid', 'completed') THEN
+        RETURN jsonb_build_object(
+            'success', true,
+            'already_completed', true,
+            'payment_id', p_payment_id,
+            'request_id', p_request_id,
+            'request_status', v_request_status
+        );
+    END IF;
+
+    IF COALESCE(v_payment.status, '') <> 'pending' THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'error', 'Cash payment is not pending approval',
+            'payment_status', v_payment.status
+        );
+    END IF;
+
+    IF v_request_status <> 'pending_approval' THEN
         RETURN jsonb_build_object(
             'success', false,
             'error', 'Request is not awaiting cash approval',
@@ -1505,31 +1925,34 @@ BEGIN
         );
     END IF;
 
-    -- 2. Authorization (service_role bypass; authenticated callers must be operator-scoped)
-    IF NOT v_is_service_role THEN
-        IF v_actor_id IS NULL THEN
-            RAISE EXCEPTION 'Unauthorized';
-        END IF;
-
-        SELECT role, organization_id
-        INTO v_actor_role, v_actor_org_id
-        FROM public.profiles
-        WHERE id = v_actor_id;
-
-        IF v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
-            RAISE EXCEPTION 'Unauthorized: insufficient role for cash approval';
-        END IF;
-
-        IF v_actor_role IN ('org_admin', 'dispatcher') THEN
-            IF v_actor_org_id IS NULL OR v_actor_org_id IS DISTINCT FROM v_request_org_id THEN
-                RAISE EXCEPTION 'Unauthorized: request outside actor organization';
-            END IF;
-        END IF;
+    IF NOT public.is_valid_emergency_status_transition(v_request_status, 'in_progress') THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'error', 'Illegal emergency status transition',
+            'from_status', v_request_status,
+            'to_status', 'in_progress'
+        );
     END IF;
 
-    -- 3. Guard: Auto-provision Org Wallet if missing
-    SELECT id, balance INTO v_org_wallet_id, v_org_balance 
-    FROM public.organization_wallets 
+    PERFORM public.set_emergency_transition_context(
+        p_source => 'approve_cash_payment',
+        p_reason => 'cash_payment_approved',
+        p_actor_id => v_actor_id,
+        p_actor_role => CASE
+            WHEN v_is_service_role THEN 'service_role'
+            ELSE COALESCE(v_actor_role, 'unknown')
+        END,
+        p_metadata => jsonb_build_object(
+            'payment_id', p_payment_id,
+            'request_id', p_request_id,
+            'previous_status', v_request_status,
+            'service_type', v_request_service_type
+        ),
+        p_allow_status_write => true
+    );
+
+    SELECT id, balance INTO v_org_wallet_id, v_org_balance
+    FROM public.organization_wallets
     WHERE organization_id = v_payment.organization_id
     FOR UPDATE;
 
@@ -1538,10 +1961,15 @@ BEGIN
         VALUES (v_payment.organization_id, 0)
         RETURNING id, balance INTO v_org_wallet_id, v_org_balance;
     END IF;
-    
+
     SELECT id INTO v_platform_wallet_id FROM public.ivisit_main_wallet LIMIT 1 FOR UPDATE;
 
-    -- 4. Resolve Platform Fee (protect against default 0.00 masking real metadata fee)
+    IF v_platform_wallet_id IS NULL THEN
+        INSERT INTO public.ivisit_main_wallet (balance, currency, last_updated)
+        VALUES (0, COALESCE(NULLIF(v_payment.currency, ''), 'USD'), NOW())
+        RETURNING id INTO v_platform_wallet_id;
+    END IF;
+
     SELECT ivisit_fee_percentage
     INTO v_fee_percentage
     FROM public.organizations
@@ -1555,39 +1983,77 @@ BEGIN
         0
     );
 
-    -- 5. Execute Ledger Operations (only if fee > 0)
     IF v_fee_amount > 0 THEN
         IF v_org_balance < v_fee_amount THEN
             RETURN jsonb_build_object('success', false, 'error', 'Organization balance insufficient for platform fee');
         END IF;
 
-        -- Deduct from Org
-        UPDATE public.organization_wallets SET balance = balance - v_fee_amount, updated_at = NOW() WHERE id = v_org_wallet_id;
-        INSERT INTO public.wallet_ledger (wallet_id, amount, transaction_type, description, reference_id)
-        VALUES (v_org_wallet_id, -v_fee_amount, 'debit', 'iVisit Platform Fee (Cash Payment)', p_payment_id);
+        INSERT INTO public.wallet_ledger (
+            wallet_id, amount, transaction_type, description, reference_id,
+            idempotency_key, metadata
+        ) VALUES (
+            v_org_wallet_id, -v_fee_amount, 'debit',
+            'iVisit Platform Fee (Cash Payment)', p_payment_id,
+            'payment:' || p_payment_id::TEXT || ':cash_org_fee_debit',
+            jsonb_build_object('source', 'approve_cash_payment')
+        )
+        ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+        RETURNING id INTO v_org_ledger_id;
 
-        -- Credit Platform
-        UPDATE public.ivisit_main_wallet SET balance = balance + v_fee_amount, last_updated = NOW() WHERE id = v_platform_wallet_id;
-        INSERT INTO public.wallet_ledger (wallet_id, amount, transaction_type, description, reference_id)
-        VALUES (v_platform_wallet_id, v_fee_amount, 'credit', 'Platform Fee (Cash Payment)', p_payment_id);
+        INSERT INTO public.wallet_ledger (
+            wallet_id, amount, transaction_type, description, reference_id,
+            idempotency_key, metadata
+        ) VALUES (
+            v_platform_wallet_id, v_fee_amount, 'credit',
+            'Platform Fee (Cash Payment)', p_payment_id,
+            'payment:' || p_payment_id::TEXT || ':cash_platform_fee_credit',
+            jsonb_build_object('source', 'approve_cash_payment')
+        )
+        ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+        RETURNING id INTO v_platform_ledger_id;
+
+        IF v_org_ledger_id IS NULL OR v_platform_ledger_id IS NULL THEN
+            RAISE EXCEPTION 'Cash settlement retry state is inconsistent';
+        END IF;
+
+        UPDATE public.organization_wallets
+        SET balance = balance - v_fee_amount,
+            updated_at = NOW()
+        WHERE id = v_org_wallet_id;
+
+        UPDATE public.ivisit_main_wallet
+        SET balance = balance + v_fee_amount,
+            last_updated = NOW()
+        WHERE id = v_platform_wallet_id;
     END IF;
 
-    -- 6. Finalize Statuses
     UPDATE public.payments
     SET status = 'completed',
         processed_at = NOW(),
         ivisit_fee_amount = v_fee_amount,
-        metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('fee_amount', v_fee_amount, 'fee', v_fee_amount),
+        metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+            'source', 'approve_cash_payment',
+            'fee_amount', v_fee_amount,
+            'fee', v_fee_amount
+        ),
         updated_at = NOW()
     WHERE id = p_payment_id;
+
     UPDATE public.emergency_requests
-    SET status = 'in_progress', payment_status = 'completed', updated_at = NOW()
+    SET status = 'in_progress',
+        payment_status = 'completed',
+        updated_at = NOW()
     WHERE id = p_request_id;
-    -- Backfill responder snapshot fields after approval/auto-dispatch so mobile receives a usable driver label.
-    IF v_request_service_type = 'ambulance' THEN
+
+    IF v_request_service_type = 'ambulance'
+       AND EXISTS (
+            SELECT 1
+            FROM public.emergency_requests request
+            WHERE request.id = p_request_id
+              AND request.status IN ('accepted', 'arrived')
+       ) THEN
         UPDATE public.emergency_requests er
-        SET
-            responder_id = COALESCE(er.responder_id, a.profile_id),
+        SET responder_id = COALESCE(er.responder_id, a.profile_id),
             responder_name = COALESCE(
                 NULLIF(BTRIM(er.responder_name), ''),
                 NULLIF(BTRIM(p.full_name), ''),
@@ -1616,24 +2082,14 @@ BEGIN
           AND er.ambulance_id = a.id;
     END IF;
 
-    SELECT
-        ambulance_id,
-        responder_name,
-        responder_phone,
-        responder_vehicle_type,
-        responder_vehicle_plate
-    INTO
-        v_assigned_ambulance_id,
-        v_responder_name,
-        v_responder_phone,
-        v_responder_vehicle_type,
-        v_responder_vehicle_plate
+    SELECT ambulance_id, responder_name, responder_phone, responder_vehicle_type, responder_vehicle_plate
+    INTO v_assigned_ambulance_id, v_responder_name, v_responder_phone, v_responder_vehicle_type, v_responder_vehicle_plate
     FROM public.emergency_requests
     WHERE id = p_request_id;
 
     RETURN jsonb_build_object(
-        'success', true, 
-        'fee_deducted', v_fee_amount, 
+        'success', true,
+        'fee_deducted', v_fee_amount,
         'new_balance', COALESCE((v_org_balance - v_fee_amount), 0),
         'ambulance_id', v_assigned_ambulance_id,
         'responder_name', v_responder_name,
@@ -1642,7 +2098,7 @@ BEGIN
         'responder_vehicle_plate', v_responder_vehicle_plate
     );
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$function$;
 
 REVOKE ALL ON FUNCTION public.create_emergency_v4(UUID, JSONB, JSONB) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.complete_card_payment(TEXT, JSONB, NUMERIC) FROM PUBLIC, anon;
@@ -2116,15 +2572,13 @@ END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
 -- 3. Availability Management
-CREATE OR REPLACE FUNCTION public.update_hospital_availability(
-    hospital_id UUID,
-    beds_available INTEGER,
-    er_wait_time INTEGER,
-    p_status TEXT,            -- renamed from 'status' to avoid ambiguity with column name
-    ambulance_count INTEGER
-) RETURNS BOOLEAN AS $$
+CREATE OR REPLACE FUNCTION public.update_hospital_availability(hospital_id uuid, beds_available integer, er_wait_time integer, p_status text, ambulance_count integer)
+ RETURNS boolean
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+AS $function$
 DECLARE
-    v_actor_id UUID := auth.uid();
+    v_actor_id UUID := auth.uid(); v_h public.hospitals%ROWTYPE; v_b jsonb;
     v_actor_role TEXT;
     v_actor_org_id UUID;
     v_hospital_org_id UUID;
@@ -2151,7 +2605,7 @@ BEGIN
         FROM public.profiles
         WHERE id = v_actor_id;
 
-        IF v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
+        IF v_actor_role IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
             RAISE EXCEPTION 'Unauthorized: insufficient role for hospital availability update';
         END IF;
 
@@ -2162,37 +2616,27 @@ BEGIN
         END IF;
     END IF;
 
-    UPDATE public.hospitals h
-    SET
-        available_beds = COALESCE(beds_available, h.available_beds),
-        emergency_wait_time_minutes = COALESCE(er_wait_time, h.emergency_wait_time_minutes),
-        wait_time = CASE
-            WHEN er_wait_time IS NULL THEN h.wait_time
-            ELSE er_wait_time || ' mins'
-        END,
-        status = COALESCE(NULLIF(TRIM(p_status), ''), h.status),    -- 'available', 'busy', 'full'
-        ambulances_count = COALESCE(ambulance_count, h.ambulances_count),
-        bed_availability = jsonb_strip_nulls(
-            COALESCE(h.bed_availability, '{}'::jsonb)
-            || jsonb_build_object(
-                'available', COALESCE(beds_available, h.available_beds),
-                'icu', COALESCE(h.icu_beds_available, 0),
-                'standard', GREATEST(
-                    0,
-                    COALESCE(beds_available, h.available_beds) - COALESCE(h.icu_beds_available, 0)
-                ),
-                'total', GREATEST(
-                    COALESCE(h.total_beds, 0),
-                    COALESCE(beds_available, h.available_beds)
-                )
-            )
-        ),
-        last_availability_update = NOW(),
-        updated_at = NOW()
-    WHERE h.id = hospital_id;
-    RETURN FOUND;
+
+ SELECT * INTO v_h FROM public.hospitals h WHERE h.id=hospital_id FOR UPDATE;
+ IF beds_available IS NOT NULL THEN
+  v_b:=public.adjust_hospital_bed_availability(v_h.available_beds,v_h.icu_beds_available,v_h.total_beds,v_h.bed_availability,beds_available,NULL,NULL);
+ END IF;
+ UPDATE public.hospitals h SET
+   available_beds=coalesce((v_b->>'available_beds')::integer,h.available_beds),
+   icu_beds_available=coalesce((v_b->>'icu_beds_available')::integer,h.icu_beds_available),
+   total_beds=coalesce((v_b->>'total_beds')::integer,h.total_beds),
+   bed_availability=coalesce(v_b->'bed_availability',h.bed_availability),
+   emergency_wait_time_minutes=coalesce(er_wait_time,h.emergency_wait_time_minutes),
+   wait_time=CASE WHEN er_wait_time IS NULL THEN h.wait_time ELSE er_wait_time||' mins' END,
+   status=coalesce(nullif(btrim(p_status),''),h.status),
+   ambulances_count=coalesce(ambulance_count,h.ambulances_count),
+   last_availability_update=CASE WHEN v_b IS NOT NULL THEN now() ELSE h.last_availability_update END,
+   updated_at=now()
+ WHERE h.id=hospital_id;
+     RETURN FOUND;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$function$
+;
 
 
 
@@ -2246,8 +2690,11 @@ USING (
 );
 
 -- 4. RPCs
-CREATE OR REPLACE FUNCTION public.upsert_service_pricing(payload JSONB)
-RETURNS JSONB AS $$
+CREATE OR REPLACE FUNCTION public.upsert_service_pricing(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+AS $function$
 DECLARE
     v_actor_id UUID := auth.uid();
     v_actor_role TEXT;
@@ -2284,7 +2731,7 @@ BEGIN
         FROM public.profiles
         WHERE id = v_actor_id;
 
-        IF v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
+        IF v_actor_role IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
             RAISE EXCEPTION 'Unauthorized: insufficient role for pricing update';
         END IF;
 
@@ -2316,10 +2763,14 @@ BEGIN
         
     RETURN jsonb_build_object('success', true);
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$function$
+;
 
-CREATE OR REPLACE FUNCTION public.upsert_room_pricing(payload JSONB)
-RETURNS JSONB AS $$
+CREATE OR REPLACE FUNCTION public.upsert_room_pricing(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+AS $function$
 DECLARE
     v_actor_id UUID := auth.uid();
     v_actor_role TEXT;
@@ -2332,8 +2783,9 @@ DECLARE
     v_price NUMERIC;
 BEGIN
     v_hospital_id := (payload->>'hospital_id')::UUID;
-    v_room_type := payload->>'room_type';
+    v_room_type := public.normalize_bed_category_key(payload->>'room_type');
     v_price := (payload->>'price_per_night')::NUMERIC;
+    IF nullif(v_room_type,'') IS NULL OR v_price IS NULL OR v_price<0 THEN RAISE EXCEPTION 'INVALID_ROOM_PRICING'; END IF;
 
     IF v_hospital_id IS NOT NULL THEN
         SELECT organization_id
@@ -2356,7 +2808,7 @@ BEGIN
         FROM public.profiles
         WHERE id = v_actor_id;
 
-        IF v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
+        IF v_actor_role IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
             RAISE EXCEPTION 'Unauthorized: insufficient role for pricing update';
         END IF;
 
@@ -2371,27 +2823,40 @@ BEGIN
         END IF;
     END IF;
     
-    INSERT INTO public.room_pricing (hospital_id, room_type, room_name, price_per_night, description)
-    VALUES (
-        v_hospital_id,
-        v_room_type,
-        payload->>'room_name',
-        v_price,
-        payload->>'description'
-    )
-    ON CONFLICT (hospital_id, room_type)
-    DO UPDATE SET
-        room_name = EXCLUDED.room_name,
-        price_per_night = EXCLUDED.price_per_night,
-        description = EXCLUDED.description,
-        updated_at = NOW();
-        
+    -- Lock one normalized hospital/category key. Existing alias rows are kept
+    -- and synchronized rather than silently deleting historical records.
+    PERFORM pg_advisory_xact_lock(hashtextextended('bed-price:'||coalesce(v_hospital_id::text,'global')||':'||v_room_type,0));
+    IF v_hospital_id IS NOT NULL THEN
+        PERFORM id FROM public.hospitals WHERE id=v_hospital_id FOR UPDATE;
+    END IF;
+    UPDATE public.room_pricing SET room_name=payload->>'room_name',
+        price_per_night=v_price,description=payload->>'description',updated_at=now()
+    WHERE hospital_id IS NOT DISTINCT FROM v_hospital_id
+      AND public.normalize_bed_category_key(room_type)=v_room_type;
+    IF NOT FOUND THEN
+        INSERT INTO public.room_pricing(hospital_id,room_type,room_name,price_per_night,description)
+        VALUES(v_hospital_id,v_room_type,payload->>'room_name',v_price,payload->>'description');
+    END IF;
+    -- The current patient app prefers explicit snapshot prices. An explicit
+    -- operator rate edit makes the maintained pricing row authoritative for that
+    -- category. Preserve count, labels and other snapshot metadata.
+    IF v_hospital_id IS NOT NULL THEN
+        UPDATE public.hospitals
+        SET bed_availability=jsonb_set(bed_availability,ARRAY[v_room_type],
+            (bed_availability->v_room_type)-'price'-'base_price'-'price_per_night')
+        WHERE id=v_hospital_id AND jsonb_typeof(bed_availability->v_room_type)='object'
+          AND (bed_availability->v_room_type) ?| ARRAY['price','base_price','price_per_night'];
+    END IF;
     RETURN jsonb_build_object('success', true);
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$function$
+;
 
-CREATE OR REPLACE FUNCTION public.delete_service_pricing(target_id UUID)
-RETURNS JSONB AS $$
+CREATE OR REPLACE FUNCTION public.delete_service_pricing(target_id uuid)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+AS $function$
 DECLARE
     v_actor_id UUID := auth.uid();
     v_actor_role TEXT;
@@ -2423,7 +2888,7 @@ BEGIN
         FROM public.profiles
         WHERE id = v_actor_id;
 
-        IF v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
+        IF v_actor_role IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
             RAISE EXCEPTION 'Unauthorized: insufficient role for pricing delete';
         END IF;
 
@@ -2441,10 +2906,14 @@ BEGIN
     DELETE FROM public.service_pricing WHERE id = target_id;
     RETURN jsonb_build_object('success', true);
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$function$
+;
 
-CREATE OR REPLACE FUNCTION public.delete_room_pricing(target_id UUID)
-RETURNS JSONB AS $$
+CREATE OR REPLACE FUNCTION public.delete_room_pricing(target_id uuid)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+AS $function$
 DECLARE
     v_actor_id UUID := auth.uid();
     v_actor_role TEXT;
@@ -2476,7 +2945,7 @@ BEGIN
         FROM public.profiles
         WHERE id = v_actor_id;
 
-        IF v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
+        IF v_actor_role IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
             RAISE EXCEPTION 'Unauthorized: insufficient role for pricing delete';
         END IF;
 
@@ -2494,7 +2963,8 @@ BEGIN
     DELETE FROM public.room_pricing WHERE id = target_id;
     RETURN jsonb_build_object('success', true);
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$function$
+;
 
 REVOKE ALL ON FUNCTION public.discharge_patient(TEXT) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.cancel_bed_reservation(TEXT) FROM PUBLIC, anon;

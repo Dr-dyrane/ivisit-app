@@ -24,6 +24,16 @@ const serviceRoleKey =
   process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.EXPO_PUBLIC_SUPABASE_SERVICE_ROLE_KEY;
 const anonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY;
 const TEST_USER_PASSWORD = 'password123!';
+const { BED_STOCK_SELECT, BED_REQUEST_SELECT, bedCategoryAssertions } = require('./bed_category_assertions');
+const VERIFY_BED_CATEGORIES = process.argv.includes('--verify-bed-categories');
+// Linked verification is explicitly opted in, pinned to the reviewed iVisit project,
+// and only uses synthetic manifest-owned records with mandatory cleanup.
+const VERIFY_LINKED_CATEGORIES = process.argv.includes('--verify-linked-category-fixtures');
+const fixtureHost = new URL(supabaseUrl || 'http://invalid').hostname;
+if (VERIFY_BED_CATEGORIES && !['localhost', '127.0.0.1', '[::1]'].includes(fixtureHost) &&
+    !(VERIFY_LINKED_CATEGORIES && fixtureHost === 'dlwtcmhdzoklveihuhjf.supabase.co' && !process.argv.includes('--prepare-browser-fixture'))) {
+  throw new Error('Bed category E2E requires a disposable endpoint or explicit linked fixture verification.');
+}
 const PREPARE_BROWSER_FIXTURE = process.argv.includes('--prepare-browser-fixture');
 const BROWSER_FIXTURE_STATES = new Set(['ready', 'offered']);
 const BROWSER_FIXTURE_PROFILES = new Set([
@@ -584,7 +594,8 @@ async function createFoundation(ctx) {
       timezone_confirmation_source: 'manual',
       available_beds: 5,
       total_beds: 10,
-      icu_beds_available: 2
+      icu_beds_available: 2,
+      ...(VERIFY_BED_CATEGORIES ? { bed_availability: { available: 5, total: 10, standard: { available: 1, price: 80 }, icu: { available: 2, price: 250 }, private: { available: 1, price: 350 }, observation: { available: 1, price: 180 } } } : {})
     })
     .select()
     .single();
@@ -933,14 +944,15 @@ async function createRichProviderFixture(ctx, foundation) {
   };
 }
 
-async function createEmergencyViaRpc({ client, userId, hospital, service_type, paymentMethod, totalAmount, specialty }) {
+async function createEmergencyViaRpc({ client, userId, hospital, service_type, paymentMethod, totalAmount, specialty, bedType, bedCount }) {
   const { data, error } = await client.rpc('create_emergency_v4', {
     p_user_id: userId,
     p_request_data: {
       hospital_id: hospital.id,
       hospital_name: hospital.name,
       service_type,
-      specialty: specialty || (service_type === 'ambulance' ? 'Emergency Medicine' : 'Internal Medicine'),
+      specialty: specialty === null ? null : (specialty || (service_type === 'ambulance' ? 'Emergency Medicine' : 'Internal Medicine')),
+      ...(bedType !== undefined ? { bed_type: bedType, bed_count: bedCount } : {}),
       ambulance_type: service_type === 'ambulance' ? 'basic' : null,
       patient_location: { lat: 6.5244, lng: 3.3792 },
       patient_snapshot: { fullName: `Patient ${TAG}` }
@@ -1693,6 +1705,83 @@ async function run() {
       }
     };
 
+    // Retain the legacy bed scenario above; exercise the current patient map payload too.
+    if (VERIFY_BED_CATEGORIES) {
+      for (const [type, quantity, expectedPrice, method] of [
+        ['icu', 2, 250, 'cash'], ['standard', 1, 80, 'cash'], ['private', 1, 350, 'cash'], ['observation', 1, 180, 'cash'],
+        ['private', 1, 350, 'wallet'], ['icu', 2, 250, 'card']
+      ]) {
+        const stock = () => qOne('hospitals', BED_STOCK_SELECT, 'id', foundation.hospital.id);
+        const before = await stock();
+        const created = await createEmergencyViaRpc({
+          client: foundation.patientClient, userId: foundation.patient.id,
+          hospital: foundation.hospital, service_type: 'bed', paymentMethod: method,
+          totalAmount: expectedPrice, specialty: null, bedType: type, bedCount: quantity
+        });
+        ctx.requestIds.add(created.request_id);
+        if (created.payment_id) ctx.paymentIds.add(created.payment_id);
+        const request = () => qOne('emergency_requests', BED_REQUEST_SELECT, 'id', created.request_id);
+        const pendingRequest = await request();
+        const pending = await stock();
+        let approved, held = null;
+        const methodAssertions = {};
+        if (method === 'cash') {
+          approved = await runJsonRpc(foundation.orgAdminClient, 'approve_cash_payment',
+            { p_payment_id: created.payment_id, p_request_id: created.request_id }, 'category bed cash approval');
+        } else if (method === 'wallet') {
+          const wallet = () => qOne('patient_wallets', 'id,balance', 'user_id', foundation.patient.id);
+          const beforeWallet = await wallet();
+          const args = { p_user_id: foundation.patient.id, p_organization_id: foundation.org.id,
+            p_emergency_request_id: created.request_id, p_amount: expectedPrice, p_currency: 'USD' };
+          approved = await runJsonRpc(foundation.patientClient, 'process_wallet_payment', args, 'category wallet settlement');
+          const retry = await runJsonRpc(foundation.patientClient, 'process_wallet_payment', args, 'category wallet retry');
+          const afterWallet = await wallet();
+          methodAssertions.walletDebitedOnce = Number(beforeWallet.balance) - Number(afterWallet.balance) === expectedPrice && retry.already_completed === true;
+        } else {
+          // Local fixture only: do not create an external Stripe intent or charge a card.
+          const intentId = 'pi_' + TAG.replace(/[^a-zA-Z0-9]/g, '') + '_bed';
+          const bind = await supabase.from('payments').update({ stripe_payment_intent_id: intentId }).eq('id', created.payment_id);
+          if (bind.error) throw bind.error;
+          const hold = await supabase.rpc('hold_card_bed', { p_payment_intent_id: intentId });
+          if (hold.error) throw hold.error;
+          const repeatHold = await supabase.rpc('hold_card_bed', { p_payment_intent_id: intentId });
+          if (repeatHold.error) throw repeatHold.error;
+          held = await stock();
+          const heldRequest = await request();
+          const args = { p_payment_intent_id: intentId, p_provider_response: {
+            id: intentId, status: 'succeeded', amount_received: expectedPrice * 100, currency: 'usd',
+            metadata: { payment_id: created.payment_id, emergency_request_id: created.request_id,
+              user_id: foundation.patient.id, organization_id: foundation.org.id }
+          } };
+          approved = await runJsonRpc(supabase, 'complete_card_payment', args, 'category synthetic card settlement');
+          const retry = await runJsonRpc(supabase, 'complete_card_payment', args, 'category synthetic card retry');
+          methodAssertions.holdBeforePayment = hold.data === true && repeatHold.data === true && heldRequest.status === 'pending_approval' && Number(held.available_beds) === Number(before.available_beds) - quantity;
+          methodAssertions.cardSettlementIdempotent = retry.already_completed === true;
+        }
+        const activeRequest = await request();
+        const active = await stock();
+        if (held) methodAssertions.cardHoldConvertedWithoutSecondDebit = Number(held.available_beds) === Number(active.available_beds) && JSON.stringify(held.bed_availability) === JSON.stringify(active.bed_availability);
+        const discharge = await foundation.orgAdminClient.rpc('discharge_patient', { request_uuid: created.request_id });
+        if (discharge.error) throw discharge.error;
+        const completedRequest = await request();
+        const released = await stock();
+        const visit = await qOne('visits', 'id,request_id,status,type,cost', 'request_id', created.request_id);
+        ctx.visitIds.add(visit.id);
+        report.scenarios['bedCategory_' + type + (method === 'cash' ? '' : '_' + method)] = {
+          type, quantity, expectedPrice, method, before, pending, held, active, released, pendingRequest, activeRequest, completedRequest,
+          assertions: {
+            ...bedCategoryAssertions({type, quantity, before, pending, active, released, pendingRequest, activeRequest, completedRequest}),
+            ...methodAssertions,
+            canonicalCategoryPrice: Number(created.canonical_total) === expectedPrice && [pendingRequest, activeRequest, completedRequest].every(row => Number(row.total_cost) === expectedPrice),
+            pendingApproval: pendingRequest.status === 'pending_approval' && pendingRequest.payment_status === 'pending',
+            approvalActivated: approved.success === true && ['accepted','arrived','in_progress'].includes(activeRequest.status) && activeRequest.payment_status === 'completed',
+            dischargeCompleted: discharge.data === true && completedRequest.status === 'completed' && visit.status === 'completed',
+            noActiveRequests: (await countActiveRequests(foundation.patient.id, 'bed')) === 0
+          }
+        };
+      }
+    }
+
     // Scenario E: Runtime tip contract check (wallet + cash tip RPC path).
     const TIP_AMOUNT_WALLET = 5;
     const TIP_AMOUNT_CASH = 3;
@@ -1917,7 +2006,7 @@ async function run() {
       outDir,
       retainBrowserFixture
         ? 'browser_emergency_fixture_report.json'
-        : 'e2e_flow_matrix_report.json'
+        : (VERIFY_BED_CATEGORIES ? 'e2e_bed_category_matrix_report.json' : 'e2e_flow_matrix_report.json')
     );
     fs.writeFileSync(outFile, JSON.stringify(report, null, 2));
     console.log('[flow-matrix] Report written:', outFile);

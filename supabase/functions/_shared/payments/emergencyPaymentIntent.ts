@@ -9,6 +9,7 @@ export type EmergencyPaymentContext = {
   request: {
     id: string;
     hospital_id: string;
+    service_type: string;
     total_cost: number | string;
   };
   payment: {
@@ -115,7 +116,7 @@ export const loadEmergencyPaymentContext = async (
 
   const { data: request, error: requestError } = await supabaseAdmin
     .from("emergency_requests")
-    .select("id, user_id, hospital_id, status, payment_status, total_cost")
+    .select("id, user_id, hospital_id, service_type, status, payment_status, total_cost")
     .eq("id", resolvedRequestId)
     .eq("user_id", userId)
     .maybeSingle();
@@ -293,6 +294,12 @@ const bindEmergencyPaymentIntent = async ({
   }
 };
 
+// Before returning a confirmable intent, lock the selected bed on its existing request.
+const holdEmergencyCardBed = async (supabaseAdmin: SupabaseAdmin, context: EmergencyPaymentContext, paymentIntent: Stripe.PaymentIntent): Promise<void> => {
+  if (context.request.service_type !== "bed") return;
+  const { data, error } = await supabaseAdmin.rpc("hold_card_bed", {p_payment_intent_id: paymentIntent.id});
+  if (error || data !== true) throw new Error(`Bed reservation unavailable: ${paymentErrorMessage(error || 'reservation not confirmed')}`);
+};
 export const getEmergencyPaymentIntent = async ({
   supabaseAdmin,
   stripe,
@@ -329,6 +336,7 @@ export const getEmergencyPaymentIntent = async ({
       destinationAccountId,
       applicationFeeInCents,
     });
+    await holdEmergencyCardBed(supabaseAdmin, context, paymentIntent);
     return paymentIntent;
   }
 
@@ -368,5 +376,6 @@ export const getEmergencyPaymentIntent = async ({
     applicationFeeInCents,
   });
 
+  await holdEmergencyCardBed(supabaseAdmin, context, paymentIntent);
   return paymentIntent;
 };
