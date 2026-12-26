@@ -3859,6 +3859,10 @@ export type Database = {
         }
         Returns: Json
       }
+      console_approve_cash_and_fulfill: {
+        Args: { p_payment_id: string; p_request_id: string }
+        Returns: Json
+      }
       console_cancel_emergency: {
         Args: { p_reason?: string; p_request_id: string }
         Returns: Json
@@ -4769,6 +4773,18 @@ export type Database = {
       }
       responder_decline_emergency: {
         Args: { p_reason: string; p_request_id: string }
+        Returns: Json
+      }
+      retire_facility_pricing_override: {
+        Args: {
+          p_expected_amount: number
+          p_expected_fallback?: Json
+          p_expected_updated_at: string
+          p_family: string
+          p_hospital_id: string
+          p_preview: boolean
+          p_target_id: string
+        }
         Returns: Json
       }
       retired_provider_discovery_ordinals: {

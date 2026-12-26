@@ -11113,3 +11113,280 @@ DO $grants$ DECLARE n text; BEGIN
  IF has_function_privilege('authenticated','public.delete_hospital_by_admin(uuid)','EXECUTE') OR has_function_privilege('service_role','public.delete_hospital_by_admin(uuid)','EXECUTE') OR has_function_privilege('anon','public.delete_hospital_by_admin(uuid)','EXECUTE') THEN RAISE EXCEPTION 'Destructive receiver still exposed'; END IF;
 END $grants$;
 -- END HOSPITAL C/D LIFECYCLE CONTRACT (2026-12-26)
+
+-- BEGIN CASH AND PRICING CONTRACTS (2026-12-26)
+-- Atomic authorized cash payment and bed acceptance / ready responder offer.
+-- REVIEW CANDIDATE ONLY. Never apply this file directly on production.
+-- App-owned core_rpcs pillar + exact forward deployment after integrated native
+-- PostgreSQL proof against the guarded category inventory/dispatch receivers.
+-- Reuses all existing schema, canonical finance, offer, bed & notification logic.
+CREATE OR REPLACE FUNCTION public.console_approve_cash_and_fulfill(
+    p_payment_id UUID,
+    p_request_id UUID
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_payment JSONB;
+    v_accept JSONB;
+    v_request public.emergency_requests%ROWTYPE;
+    v_assignment public.emergency_responder_assignments%ROWTYPE;
+    v_receipt JSONB;
+    v_outcome TEXT;
+BEGIN
+    IF auth.uid() IS NULL THEN RAISE EXCEPTION 'Unauthorized'; END IF;
+
+    -- Canonical approval owns exact payment/request locking, cash-method,
+    -- actor role & organization validation, fee ledger, payment and request
+    -- transition. Its transaction remains open across this wrapper.
+    v_payment := public.approve_cash_payment(p_payment_id, p_request_id);
+    IF NOT COALESCE((v_payment->>'success')::BOOLEAN, false) THEN
+        RAISE EXCEPTION '%', COALESCE(v_payment->>'error', 'Cash approval failed');
+    END IF;
+
+    SELECT * INTO STRICT v_request FROM public.emergency_requests
+    WHERE id = p_request_id FOR UPDATE;
+    IF COALESCE(v_request.payment_status, '') NOT IN ('paid', 'completed') THEN
+        RAISE EXCEPTION 'Cash approval could not be verified';
+    END IF;
+
+    -- An earlier independent approval is not this transaction. Never falsely
+    -- claim we rolled it back, and never chain a fresh care write from retry.
+    -- The receipt is written only after proving a successful atomic decision.
+    -- Verify existing payment metadata UPDATE authority in native RLS fixture.
+    IF COALESCE((v_payment->>'already_completed')::BOOLEAN, false) THEN
+        SELECT payment.metadata->'console_cash_fulfillment_v1' INTO v_receipt
+        FROM public.payments payment
+        WHERE payment.id=p_payment_id AND payment.emergency_request_id=p_request_id
+        FOR UPDATE;
+        IF jsonb_typeof(v_receipt) IS DISTINCT FROM 'object'
+           OR v_receipt->>'request_id' IS DISTINCT FROM p_request_id::TEXT
+           OR v_receipt->>'payment_id' IS DISTINCT FROM p_payment_id::TEXT
+           OR v_receipt->>'service_type' IS DISTINCT FROM v_request.service_type THEN
+            RAISE EXCEPTION 'Cash was already approved separately. Continue the request workflow.';
+        END IF;
+        IF v_receipt->>'outcome'='offer_sent' AND v_request.service_type='ambulance' THEN
+            -- Assignment history proves the recorded offer belonged to this
+            -- request, even when it has since declined/requeued/completed.
+            SELECT * INTO v_assignment FROM public.emergency_responder_assignments
+            WHERE id::TEXT=v_receipt->>'assignment_id'
+              AND emergency_request_id=p_request_id;
+            IF NOT FOUND OR v_assignment.ambulance_id IS NULL OR v_assignment.responder_id IS NULL THEN
+                RAISE EXCEPTION 'Recorded cash fulfillment could not be verified';
+            END IF;
+        ELSIF v_receipt->>'outcome'='bed_accepted' AND v_request.service_type='bed' THEN
+            IF v_receipt->>'hospital_id' IS NULL THEN
+                RAISE EXCEPTION 'Recorded cash fulfillment could not be verified';
+            END IF;
+        ELSE
+            RAISE EXCEPTION 'Recorded cash fulfillment could not be verified';
+        END IF;
+        RETURN v_receipt || jsonb_build_object(
+            'success',true,'already_completed',true,'request_status',v_request.status);
+    END IF;
+
+    IF v_request.service_type = 'bed' THEN
+        -- The pending→in_progress canonical transition must have already
+        -- reserved the exact quantity/category via guarded resource sync.
+        -- Deploy ONLY with the guarded inventory migration (legacy floor-to-
+        -- zero trigger cannot provide the rollback promised by this command).
+        IF v_request.status <> 'in_progress' OR v_request.hospital_id IS NULL THEN
+            RAISE EXCEPTION 'Bed reservation could not be confirmed';
+        END IF;
+        v_accept := public.console_accept_bed_emergency(
+            p_request_id, v_request.hospital_id, v_request.bed_number
+        );
+        IF NOT COALESCE((v_accept->>'success')::BOOLEAN, false) THEN
+            RAISE EXCEPTION 'Bed acceptance could not be confirmed';
+        END IF;
+        SELECT * INTO STRICT v_request FROM public.emergency_requests WHERE id=p_request_id;
+        IF v_request.status <> 'accepted' OR v_request.hospital_id IS NULL THEN
+            RAISE EXCEPTION 'Bed acceptance could not be confirmed';
+        END IF;
+        v_outcome := 'bed_accepted';
+        v_receipt := jsonb_build_object('hospital_id',v_request.hospital_id);
+    ELSIF v_request.service_type = 'ambulance' THEN
+        -- Existing automatic dispatch trigger owns selection, readiness,
+        -- geography/scope, actual crew, payment proof & concurrency. Never
+        -- issue a parallel manual assignment (or treat pending as offered).
+        SELECT * INTO v_assignment
+        FROM public.emergency_responder_assignments
+        WHERE id=v_request.current_responder_assignment_id
+          AND emergency_request_id=p_request_id
+        FOR UPDATE;
+        IF NOT FOUND OR v_assignment.ambulance_id IS NULL OR v_assignment.responder_id IS NULL
+           OR v_request.status <> 'in_progress'
+           OR v_assignment.status <> 'offered'
+           OR v_assignment.offer_expires_at IS NULL
+           OR v_assignment.offer_expires_at <= NOW() THEN
+            RAISE EXCEPTION 'No eligible ambulance is ready. Cash was not approved by this action.';
+        END IF;
+        v_outcome := 'offer_sent';
+        v_receipt := jsonb_build_object('assignment_id',v_assignment.id);
+    ELSE
+        RAISE EXCEPTION 'Unsupported request service';
+    END IF;
+
+    -- Existing payment metadata, no additional table or schema. Receipt
+    -- records the immutable committed outcome, not a promise that a ride will
+    -- remain offered indefinitely. A lost response may safely be retried.
+    v_receipt := v_receipt || jsonb_build_object(
+        'success',true,'outcome',v_outcome,'request_id',p_request_id,
+        'payment_id',p_payment_id,'service_type',v_request.service_type,
+        'request_status',v_request.status);
+    UPDATE public.payments
+    SET metadata=COALESCE(metadata,'{}'::JSONB)
+          || jsonb_build_object('console_cash_fulfillment_v1',v_receipt)
+    WHERE id=p_payment_id AND emergency_request_id=p_request_id;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Cash fulfillment receipt could not be persisted'; END IF;
+    -- Preserve authenticated legacy response fields only for fresh approval.
+    -- Only the minimal immutable receipt is persisted.
+    RETURN v_payment || v_receipt;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.console_approve_cash_and_fulfill(UUID, UUID) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.console_approve_cash_and_fulfill(UUID, UUID) TO authenticated;
+-- REVIEW ONLY. Not a migration; never apply to production without canonical
+-- App/Console schema parity and isolated Postgres lifecycle proof.
+CREATE OR REPLACE FUNCTION public.retire_facility_pricing_override(
+  p_hospital_id uuid, p_family text, p_target_id uuid,
+  p_expected_amount numeric, p_expected_updated_at timestamptz,
+  p_preview boolean, p_expected_fallback jsonb DEFAULT NULL
+) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'public'
+AS $$
+DECLARE
+  actor_role text; actor_org uuid; facility_org uuid;
+  price_type text; row_amount numeric; row_updated timestamptz;
+  category text; target_quote jsonb; quote jsonb; after_quotes jsonb := '{}'::jsonb;
+  tier text; affected text[]; matching_rows integer;
+BEGIN
+  IF auth.uid() IS NULL OR p_hospital_id IS NULL OR p_target_id IS NULL
+      OR p_expected_amount IS NULL OR p_expected_updated_at IS NULL
+      OR p_preview IS NULL OR p_family IS NULL OR p_family NOT IN ('room','service') THEN
+    RAISE EXCEPTION 'INVALID_PRICE_RETIREMENT';
+  END IF;
+  SELECT role,organization_id INTO actor_role,actor_org FROM public.profiles WHERE id=auth.uid();
+  IF actor_role IS NULL OR actor_role NOT IN ('admin','org_admin') THEN
+    RAISE EXCEPTION 'PRICE_RETIREMENT_DENIED';
+  END IF;
+  -- Check scope before any pricing lookup or lock (no foreign-row oracle).
+  SELECT organization_id INTO facility_org FROM public.hospitals WHERE id=p_hospital_id;
+  IF NOT FOUND OR facility_org IS NULL OR (actor_role='org_admin' AND actor_org IS DISTINCT FROM facility_org) THEN
+    RAISE EXCEPTION 'PRICE_RETIREMENT_DENIED';
+  END IF;
+  -- A fallback row lock alone misses new higher-precedence global rows, and
+  -- service UPSERT does not use advisory locks. This short per-family lock
+  -- excludes writers (not readers), including direct SQL and new-row inserts.
+  -- Fail fast on all subsequent conflicting locks; never deadlock with an
+  -- existing facility/category writer holding a different lock first.
+  IF p_family='room' THEN
+    LOCK TABLE public.room_pricing IN SHARE ROW EXCLUSIVE MODE NOWAIT;
+  ELSE
+    LOCK TABLE public.service_pricing IN SHARE ROW EXCLUSIVE MODE NOWAIT;
+  END IF;
+  -- Room upsert takes category advisory lock before the hospital row lock.
+  -- Discover category nonlocking, then lock and recheck exact row below.
+  IF p_family='room' THEN
+    SELECT room_type INTO price_type FROM public.room_pricing
+      WHERE id=p_target_id AND hospital_id=p_hospital_id;
+    IF NOT FOUND THEN RAISE EXCEPTION 'PRICE_CHANGED'; END IF;
+    category:=public.normalize_bed_category_key(price_type);
+    IF NOT pg_try_advisory_xact_lock(hashtextextended('bed-price:'||p_hospital_id::text||':'||category,0)) THEN RAISE EXCEPTION 'PRICE_REVIEW_AGAIN'; END IF;
+  END IF;
+  SELECT organization_id INTO facility_org FROM public.hospitals WHERE id=p_hospital_id FOR UPDATE NOWAIT;
+  IF NOT FOUND OR facility_org IS NULL OR (actor_role='org_admin' AND actor_org IS DISTINCT FROM facility_org) THEN
+    RAISE EXCEPTION 'PRICE_RETIREMENT_DENIED';
+  END IF;
+  IF p_family='room' THEN
+    SELECT room_type,price_per_night,updated_at INTO price_type,row_amount,row_updated
+      FROM public.room_pricing WHERE id=p_target_id AND hospital_id=p_hospital_id FOR UPDATE NOWAIT;
+  ELSE
+    SELECT service_type,base_price,updated_at INTO price_type,row_amount,row_updated
+      FROM public.service_pricing WHERE id=p_target_id AND hospital_id=p_hospital_id FOR UPDATE NOWAIT;
+  END IF;
+  IF NOT FOUND OR row_amount IS DISTINCT FROM p_expected_amount OR row_updated IS DISTINCT FROM p_expected_updated_at THEN
+    RAISE EXCEPTION 'PRICE_CHANGED';
+  END IF;
+  IF p_family='room' THEN
+    IF public.normalize_bed_category_key(price_type) IS DISTINCT FROM category THEN RAISE EXCEPTION 'PRICE_CHANGED'; END IF;
+    SELECT count(*) INTO matching_rows FROM public.room_pricing WHERE hospital_id=p_hospital_id
+      AND public.normalize_bed_category_key(room_type)=category;
+    IF matching_rows<>1 THEN RAISE EXCEPTION 'DUPLICATE_RATE_CATEGORY'; END IF;
+    target_quote:=public.resolve_bed_category_quote(p_hospital_id,category);
+    affected:=ARRAY[category];
+  ELSE
+    IF price_type NOT IN ('ambulance','ambulance_advanced','ambulance_critical') THEN RAISE EXCEPTION 'UNSUPPORTED_RATE_TYPE'; END IF;
+    SELECT count(*) INTO matching_rows FROM public.service_pricing WHERE hospital_id=p_hospital_id
+      AND lower(btrim(service_type))=price_type;
+    IF matching_rows<>1 THEN RAISE EXCEPTION 'DUPLICATE_RATE_CATEGORY'; END IF;
+    target_quote:=public.resolve_emergency_pricing(price_type,p_hospital_id,NULL,0);
+    -- A generic ambulance price can influence all tiers; review all three.
+    affected:=CASE WHEN price_type='ambulance' THEN ARRAY['ambulance','ambulance_advanced','ambulance_critical'] ELSE ARRAY[price_type] END;
+  END IF;
+  IF target_quote->>'pricing_row_id' IS DISTINCT FROM p_target_id::text THEN RAISE EXCEPTION 'RATE_NOT_AUTHORITATIVE'; END IF;
+
+  -- Conservative v1: block deletion if any active/reserved request in the
+  -- affected facility/service has an absent or inconsistent fixed settlement.
+  IF EXISTS (
+    SELECT 1 FROM public.emergency_requests r LEFT JOIN public.payments p ON p.id=r.payment_id
+    WHERE r.hospital_id=p_hospital_id
+      AND r.service_type=CASE WHEN p_family='room' THEN 'bed' ELSE 'ambulance' END
+      AND (r.status NOT IN ('completed','cancelled') OR r.card_bed_hold_intent_id IS NOT NULL)
+      AND (p.id IS NULL OR p.amount IS DISTINCT FROM r.total_cost
+        OR p.metadata->>'canonical_total' IS NULL
+        OR CASE WHEN p.metadata->>'canonical_total' ~ '^[0-9]+([.][0-9]+)?$'
+           THEN (p.metadata->>'canonical_total')::numeric IS DISTINCT FROM p.amount ELSE true END)
+  ) OR EXISTS (
+    SELECT 1 FROM public.payments p WHERE p.metadata->>'pricing_row_id'=p_target_id::text
+      AND (p.metadata->>'canonical_total' IS NULL OR
+       CASE WHEN p.metadata->>'canonical_total' ~ '^[0-9]+([.][0-9]+)?$'
+           THEN (p.metadata->>'canonical_total')::numeric IS DISTINCT FROM p.amount ELSE true END)
+  ) THEN RAISE EXCEPTION 'PRICE_DEPENDENCY_UNVERIFIED'; END IF;
+
+  -- The preview uses a deliberately rolled-back subtransaction, ensuring the
+  -- exact production quote receiver sees the same hypothetical absence.
+  BEGIN
+    IF p_family='room' THEN
+      DELETE FROM public.room_pricing WHERE id=p_target_id AND hospital_id=p_hospital_id;
+    ELSE
+      DELETE FROM public.service_pricing WHERE id=p_target_id AND hospital_id=p_hospital_id;
+    END IF;
+    IF NOT FOUND THEN RAISE EXCEPTION 'PRICE_CHANGED'; END IF;
+    FOREACH tier IN ARRAY affected LOOP
+      IF p_family='room' THEN quote:=public.resolve_bed_category_quote(p_hospital_id,tier);
+      ELSE quote:=public.resolve_emergency_pricing(tier,p_hospital_id,NULL,0); END IF;
+      IF quote->>'base_cost' IS NULL OR (quote->>'base_cost')::numeric <= 0
+         OR quote->>'pricing_source' IS NULL OR quote->>'pricing_row_id'=p_target_id::text THEN
+        RAISE EXCEPTION 'PRICE_FALLBACK_UNAVAILABLE';
+      END IF;
+      after_quotes:=after_quotes||jsonb_build_object(tier,jsonb_build_object(
+        'amount',(quote->>'base_cost')::numeric,'currency',quote->>'currency',
+        'source',quote->>'pricing_source','row_id',quote->>'pricing_row_id'));
+    END LOOP;
+    IF p_preview THEN RAISE SQLSTATE 'P7R01' USING MESSAGE='ROLLBACK_PRICE_PREVIEW'; END IF;
+    IF p_expected_fallback IS DISTINCT FROM after_quotes THEN RAISE EXCEPTION 'PRICE_FALLBACK_CHANGED'; END IF;
+  EXCEPTION WHEN SQLSTATE 'P7R01' THEN
+    IF NOT p_preview THEN RAISE; END IF;
+  END;
+  RETURN jsonb_build_object('success',true,'preview',p_preview,'hospital_id',p_hospital_id,
+    'target_id',p_target_id,'fallback',after_quotes);
+EXCEPTION WHEN lock_not_available THEN
+  RAISE EXCEPTION 'PRICE_REVIEW_AGAIN';
+END;
+$$;
+REVOKE ALL ON FUNCTION public.retire_facility_pricing_override(uuid,text,uuid,numeric,timestamptz,boolean,jsonb) FROM PUBLIC,anon;
+GRANT EXECUTE ON FUNCTION public.retire_facility_pricing_override(uuid,text,uuid,numeric,timestamptz,boolean,jsonb) TO authenticated;
+
+-- REVIEW ONLY: admit with retirement RPC after exact catalog verification.
+-- Platform/organization operators use retire_facility_pricing_override.
+-- Leave service_role legacy maintenance/test scripts and insert/update alone.
+REVOKE DELETE ON public.room_pricing, public.service_pricing FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.delete_room_pricing(uuid), public.delete_service_pricing(uuid)
+  FROM PUBLIC, anon, authenticated;
+-- Existing service_role grants are deliberately retained, not expanded.
+
+-- END CASH AND PRICING CONTRACTS (2026-12-26)
