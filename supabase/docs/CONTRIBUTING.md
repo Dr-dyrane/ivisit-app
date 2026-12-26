@@ -287,6 +287,7 @@ Rules:
 - Heavy matrix runs must auto-run cleanup apply before final guards (`hardening:full` now does this).
 - Do not push if cleanup preview still shows planned test rows.
 - Do not merge if contract drift guard reports missing tables/columns/RPC signatures.
+- Contract drift is a schema/signature gate: use read-only table projections and linked PostgreSQL function catalog metadata. Never execute referenced business RPCs with null/default arguments under service role merely to discover signatures. Runtime/RLS behavior requires separately scoped, rollback-safe tests. Explicitly identify Demo-only calls with isolated-transport and local-handler proof rather than hiding missing live RPCs.
 - CI also enforces this via `cleanup-side-effects-guard` workflow on push/pull_request.
 - Keep test identifiers patterned (`*-matrix-*`, `flow-matrix-*`, `cash-role-matrix-*`, `mutation-role-matrix-*`, `@ivisit-e2e.local`) so cleanup is deterministic.
 - Cleanup must run after test suites and before final validation/commit.
