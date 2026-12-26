@@ -124,12 +124,13 @@ function run() {
     includesAll(source.security, [
       'CREATE POLICY "Org Admins insert ambulances"',
       'CREATE POLICY "Org Admins update ambulances"',
-      'CREATE POLICY "Org Admins delete idle ambulances"',
+      'DROP POLICY IF EXISTS "Org Admins delete idle ambulances"',
       "actor.role = 'org_admin'",
       'organization_id = public.p_get_current_org_id()',
       'organization_id IS NULL',
       'WITH CHECK (',
       'REVOKE INSERT, UPDATE, DELETE ON public.ambulances FROM anon, authenticated;',
+      'REVOKE DELETE,TRUNCATE ON public.ambulances FROM PUBLIC,anon,authenticated;',
     ]),
     files.security
   );

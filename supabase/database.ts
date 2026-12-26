@@ -227,6 +227,7 @@ export type Database = {
           location_received_at: string | null
           organization_id: string | null
           profile_id: string | null
+          retired_at: string | null
           status: string | null
           telemetry_lease_expires_at: string | null
           telemetry_sequence: number
@@ -253,6 +254,7 @@ export type Database = {
           location_received_at?: string | null
           organization_id?: string | null
           profile_id?: string | null
+          retired_at?: string | null
           status?: string | null
           telemetry_lease_expires_at?: string | null
           telemetry_sequence?: number
@@ -278,6 +280,7 @@ export type Database = {
           location_received_at?: string | null
           organization_id?: string | null
           profile_id?: string | null
+          retired_at?: string | null
           status?: string | null
           telemetry_lease_expires_at?: string | null
           telemetry_sequence?: number
@@ -4773,6 +4776,10 @@ export type Database = {
       }
       responder_decline_emergency: {
         Args: { p_reason: string; p_request_id: string }
+        Returns: Json
+      }
+      retire_ambulance: {
+        Args: { p_ambulance_id: string; p_expected_updated_at: string }
         Returns: Json
       }
       retire_facility_pricing_override: {
