@@ -3,6 +3,7 @@ import { fetchNearbyProviderRows } from "./database.ts";
 import { choosePreferredProviderImage } from "./media.ts";
 import { toHospitalUpsertRow, toProviderUpsertRow } from "./persistence.ts";
 import { toMergeKey } from "./rows.ts";
+import { FACILITY_MANUAL_REVIEW_MESSAGE, isFacilityManualReviewConflict } from "./identityConflict.ts";
 
 const toSafeString = (value: unknown, fallback = ""): string => {
   if (typeof value !== "string") return fallback;
@@ -63,11 +64,17 @@ export const persistDiscoveredProviderRows = async ({
   if (providerPlaceIds.length > 0) {
     const { data: existingRows, error: existingError } = await supabaseClient
       .from("hospitals")
-      .select("place_id,image,image_source,image_confidence,image_attribution_text")
+      .select("place_id,organization_id,image,image_source,image_confidence,image_attribution_text")
       .in("place_id", providerPlaceIds);
 
     if (existingError) {
-      console.error("[discover-hospitals] existing image lookup failed", existingError);
+      console.error("[discover-hospitals] existing identity lookup failed", existingError);
+      // Cannot establish ownership: degrade to existing results, no write.
+      return {
+        dbResults: Array.isArray(nextDbResults) ? nextDbResults : [],
+        providerPersistenceCount,
+        providerPersistenceErrorCount: providerPersistenceErrorCount + providerOnlyRows.length,
+      };
     } else {
       (Array.isArray(existingRows) ? existingRows : []).forEach((row: any) => {
         const key = toSafeString(row?.place_id);
@@ -83,6 +90,17 @@ export const persistDiscoveredProviderRows = async ({
     );
   }
 
+  // Provider-derived operational fields are not authority for an owned facility.
+  // Keep existing UUID/ownership/verification/capacity; never claim or overwrite.
+  providerOnlyRows = providerOnlyRows.filter((row: any) => {
+    const existing = existingByPlaceId.get(toSafeString(row?.place_id));
+    if (!existing?.organization_id) return true;
+    providerPersistenceErrorCount += 1;
+    console.warn("[discover-hospitals] provider identity needs manual review", {
+      reason: FACILITY_MANUAL_REVIEW_MESSAGE, providerType: row?.provider_type,
+    });
+    return false;
+  });
   const upsertRows = providerOnlyRows
     .map((row: any) => {
       const existing = existingByPlaceId.get(toSafeString(row?.place_id));
@@ -144,21 +162,44 @@ export const persistDiscoveredProviderRows = async ({
         continue;
       }
 
+      if (isFacilityManualReviewConflict(rowUpsertError)) {
+        providerPersistenceErrorCount += 1;
+        console.warn("[discover-hospitals] provider identity needs manual review", {
+          reason: FACILITY_MANUAL_REVIEW_MESSAGE, providerType: row?.provider_type,
+        });
+        continue;
+      }
+
       if (rowUpsertError?.code === "23505") {
         const { data: coordinateMatches, error: coordinateLookupError } = await supabaseClient
           .from("hospitals")
-          .select("id, provider_type")
+          .select("id, provider_type, organization_id")
           .eq("latitude", row.latitude)
           .eq("longitude", row.longitude)
           .limit(1);
         const coordinateMatch = Array.isArray(coordinateMatches) ? coordinateMatches[0] : null;
 
+        if (!coordinateLookupError && coordinateMatch?.organization_id) {
+          providerPersistenceErrorCount += 1;
+          console.warn("[discover-hospitals] provider coordinate conflicts with owned facility", {
+            reason: FACILITY_MANUAL_REVIEW_MESSAGE, providerType: row?.provider_type,
+          });
+          continue;
+        }
         if (!coordinateLookupError && coordinateMatch?.id && coordinateMatch?.provider_type === row.provider_type) {
-          const { error: coordinateUpdateError } = await supabaseClient
+          const { data: coordinateUpdated, error: coordinateUpdateError } = await supabaseClient
             .from("hospitals")
             .update(row)
-            .eq("id", coordinateMatch.id);
+            .eq("id", coordinateMatch.id)
+            .is("organization_id", null).select("id").maybeSingle();
 
+          if (isFacilityManualReviewConflict(coordinateUpdateError) || (!coordinateUpdateError && !coordinateUpdated?.id)) {
+            providerPersistenceErrorCount += 1;
+            console.warn("[discover-hospitals] provider coordinate needs manual review", {
+              reason: FACILITY_MANUAL_REVIEW_MESSAGE, providerType: row?.provider_type,
+            });
+            continue;
+          }
           if (!coordinateUpdateError) {
             persistedPlaceIds.push(toSafeString(row?.place_id));
             continue;

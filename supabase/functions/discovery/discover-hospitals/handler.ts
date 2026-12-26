@@ -1,3 +1,4 @@
+import { withoutRetiredProviderRows } from "../../_shared/domain/providers/retirementDiscovery.ts";
 import {
   buildConfiguredProviderMediaProxyUrl,
   getProviderGooglePlacesConfig,
@@ -79,15 +80,16 @@ export const handleDiscoverHospitalsRequest = async (req: Request): Promise<Resp
         providerCategory,
         countryCode: typeof body?.countryCode === "string" ? body.countryCode : "",
       });
-      const normalizedRows = normalizeGoogleDirectoryRows({
+      const directoryClient = createServiceClient();
+      const normalizedRows = await withoutRetiredProviderRows(directoryClient, normalizeGoogleDirectoryRows({
         providerData,
         providerCategory,
         buildMediaProxyUrl: buildConfiguredProviderMediaProxyUrl,
-      });
+      }));
       const firstRow = normalizedRows[0];
       const persistence = normalizedRows.length > 0
         ? await persistDiscoveredProviderRows({
-            supabaseClient: createServiceClient(),
+            supabaseClient: directoryClient,
             dbResults: [],
             normalizedProviderRows: normalizedRows,
             isEmergencyMode: false,
@@ -102,7 +104,7 @@ export const handleDiscoverHospitalsRequest = async (req: Request): Promise<Resp
         : { providerPersistenceCount: 0, providerPersistenceErrorCount: 0 };
 
       return jsonResponse({
-        data: normalizedRows,
+        data: await withoutRetiredProviderRows(directoryClient, normalizedRows),
         meta: {
           action,
           provider_category: providerCategory,
@@ -137,12 +139,16 @@ export const handleDiscoverHospitalsRequest = async (req: Request): Promise<Resp
         );
       }
 
+      const enrichmentClient = createServiceClient();
+      if (!(await withoutRetiredProviderRows(enrichmentClient, [{ place_id: placeId }])).length) {
+        return jsonResponse({ data: null, meta: { action, provider_category: providerCategory, persisted: false } });
+      }
       const {
         enrichedRow,
         persisted,
         providerPersistenceError,
       } = await enrichGoogleProviderDetails({
-        supabaseClient: createServiceClient(),
+        supabaseClient: enrichmentClient,
         apiKey: googleApiKey,
         placeId,
         providerCategory,
@@ -151,7 +157,7 @@ export const handleDiscoverHospitalsRequest = async (req: Request): Promise<Resp
 
       return jsonResponse(
         {
-          data: enrichedRow,
+          data: enrichedRow ? (await withoutRetiredProviderRows(enrichmentClient, [enrichedRow]))[0] ?? null : null,
           meta: {
             action,
             provider_category: providerCategory,
@@ -290,7 +296,7 @@ export const handleDiscoverHospitalsRequest = async (req: Request): Promise<Resp
         console.error("[discover-hospitals] provider fetch failed", providerError);
       }
 
-      normalizedProviderHospitals = normalizeExternalProviderRows({
+      normalizedProviderHospitals = await withoutRetiredProviderRows(supabaseClient, normalizeExternalProviderRows({
         providerData,
         providerSource,
         latitude,
@@ -298,7 +304,7 @@ export const handleDiscoverHospitalsRequest = async (req: Request): Promise<Resp
         radiusMeters: radius,
         providerCategory,
         buildMediaProxyUrl: buildConfiguredProviderMediaProxyUrl,
-      });
+      }));
 
       if (mergeWithDatabase && normalizedProviderHospitals.length > 0) {
         const persistenceResult = await persistDiscoveredProviderRows({
@@ -321,9 +327,9 @@ export const handleDiscoverHospitalsRequest = async (req: Request): Promise<Resp
     // isEmergencyMode -> nearby_hospitals (all dispatchable hospitals, no category filter needed).
     // explore mode -> nearby_providers already filtered by provider_type, with secondary guards earlier.
     const { limitedResults, prioritizedDbResults } = mergeProviderDiscoveryRows({
-      dbResults,
-      categoryFilteredDbResults,
-      normalizedProviderRows: normalizedProviderHospitals,
+      dbResults: await withoutRetiredProviderRows(supabaseClient, dbResults),
+      categoryFilteredDbResults: await withoutRetiredProviderRows(supabaseClient, categoryFilteredDbResults),
+      normalizedProviderRows: await withoutRetiredProviderRows(supabaseClient, normalizedProviderHospitals),
       providerSource,
       isEmergencyMode,
       latitude,
@@ -349,7 +355,7 @@ export const handleDiscoverHospitalsRequest = async (req: Request): Promise<Resp
 
     return jsonResponse(
       {
-        data: limitedResults,
+        data: await withoutRetiredProviderRows(supabaseClient, limitedResults),
         meta: {
           provider_count: providerData.length,
           provider_source: providerSource,

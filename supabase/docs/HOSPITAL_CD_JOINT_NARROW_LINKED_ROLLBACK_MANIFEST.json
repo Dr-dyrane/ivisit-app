@@ -1,0 +1,16 @@
+{
+  "runTag": "c672f325-5f88-4d84-91e6-7aedb0526ac2",
+  "actors": [
+    "581285d0-18e3-5af5-f0af-6eff0a4bebf5",
+    "6d61cf7b-1f22-e2d5-57f3-e05c845c7208",
+    "a544421e-281b-e450-1478-a0b4ea56c43d"
+  ],
+  "organizations": [
+    "6f8e1d77-7daf-770b-96a6-f0e7cdea1a65",
+    "b9a4d2ea-8240-4675-8649-87b2d080407e"
+  ],
+  "candidateSHA256": "fe07538e3a3eff8ca5fe1ee12d0f76c960094b1e7c86ed3f0ae8161366720115",
+  "rollbackSHA256": "9a028372035d7039aee4b943a541842eb5b51dcee7be2162eb67aa7dda310c60",
+  "syntheticOnly": true,
+  "linkedProofPending": true
+}

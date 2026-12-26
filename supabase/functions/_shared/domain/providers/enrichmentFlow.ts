@@ -2,6 +2,7 @@ import { withProviderDefaults } from "./defaults.ts";
 import { fetchGoogleProviderDetails } from "./googlePlaces.ts";
 import { normalizeGooglePlace, type ProviderMediaProxyBuilder } from "./normalizeExternal.ts";
 import { toHospitalUpsertRow, toProviderUpsertRow } from "./persistence.ts";
+import { FACILITY_MANUAL_REVIEW_MESSAGE, isFacilityManualReviewConflict } from "./identityConflict.ts";
 
 export const enrichGoogleProviderDetails = async ({
   supabaseClient,
@@ -28,6 +29,7 @@ export const enrichGoogleProviderDetails = async ({
   );
   const upsertRow = toHospitalUpsertRow(normalized);
   let persistedRow: any = null;
+  let preservedOwnedRow: any = null;
   let providerPersistenceError: string | null = null;
 
   if (
@@ -37,20 +39,33 @@ export const enrichGoogleProviderDetails = async ({
     Number.isFinite(upsertRow?.latitude) &&
     Number.isFinite(upsertRow?.longitude)
   ) {
-    const { data: hospitalRow, error: upsertError } = await supabaseClient
-      .from("hospitals")
-      .upsert(upsertRow, {
-        onConflict: "place_id",
-        ignoreDuplicates: false,
-      })
-      .select("*")
-      .maybeSingle();
-
-    if (upsertError) {
-      providerPersistenceError = upsertError.message || "provider_upsert_failed";
-      console.error("[discover-hospitals] provider detail upsert failed", upsertError);
+    // Detail enrichment is not a management update. Leave owned records intact;
+    // a separate reviewed provider-link/enrichment policy may safely merge metadata.
+    const { data: existing, error: lookupError } = await supabaseClient
+      .from("hospitals").select("*").eq("place_id", upsertRow.place_id).maybeSingle();
+    if (lookupError) {
+      providerPersistenceError = lookupError.message || "provider_lookup_failed";
+    } else if (existing?.organization_id) {
+      preservedOwnedRow = existing;
+      providerPersistenceError = FACILITY_MANUAL_REVIEW_MESSAGE;
+      console.warn("[discover-hospitals] provider detail needs manual review");
     } else {
-      persistedRow = hospitalRow;
+      const { data: hospitalRow, error: upsertError } = await supabaseClient
+        .from("hospitals")
+        .upsert(upsertRow, {
+          onConflict: "place_id",
+          ignoreDuplicates: false,
+        })
+        .select("*")
+        .maybeSingle();
+
+      if (upsertError) {
+        providerPersistenceError = isFacilityManualReviewConflict(upsertError)
+          ? FACILITY_MANUAL_REVIEW_MESSAGE : upsertError.message || "provider_upsert_failed";
+        console.error("[discover-hospitals] provider detail upsert failed", upsertError);
+      } else {
+        persistedRow = hospitalRow;
+      }
     }
   }
 
@@ -76,7 +91,8 @@ export const enrichGoogleProviderDetails = async ({
   const enrichedRow = {
     ...(persistedRow || {}),
     ...normalized,
-    id: persistedRow?.id ?? normalized.place_id,
+    ...(preservedOwnedRow || {}),
+    id: preservedOwnedRow?.id ?? persistedRow?.id ?? normalized.place_id,
     google_phone: normalized.phone,
     google_website: normalized.website,
     google_rating: normalized.rating,

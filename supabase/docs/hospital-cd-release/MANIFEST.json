@@ -1,0 +1,13 @@
+{
+  "status": "not installed; root review required",
+  "phaseOrder": [
+    "20261226061000_hospital_cd_guarded_phase1.sql",
+    "20261226062000_hospital_cd_enable_final_approval.sql",
+    "20261226063000_hospital_cd_emergency_disable.sql"
+  ],
+  "sha256": {
+    "20261226061000_hospital_cd_guarded_phase1.sql": "3cf5ce425d882e3ba82ef3c41a37a0aac42b08f7d61596c6276a737f30bd2659",
+    "20261226062000_hospital_cd_enable_final_approval.sql": "417f69afaf32ee61b59ac3be0d239bfc65105d207376e232ead217e8521201f0",
+    "20261226063000_hospital_cd_emergency_disable.sql": "3cb98f37ef34dc14be39549086a852d97fb00981d627932d976fdd5c2f207a61"
+  }
+}

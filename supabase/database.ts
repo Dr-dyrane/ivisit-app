@@ -1479,6 +1479,7 @@ export type Database = {
           last_availability_update: string | null
           latitude: number | null
           longitude: number | null
+          management_activation_pending: boolean | null
           name: string
           org_admin_id: string | null
           organization_id: string | null
@@ -1488,6 +1489,7 @@ export type Database = {
           provider_source: string | null
           provider_type: string
           rating: number | null
+          retired_at: string | null
           service_types: string[] | null
           specialties: string[] | null
           status: string | null
@@ -1530,6 +1532,7 @@ export type Database = {
           last_availability_update?: string | null
           latitude?: number | null
           longitude?: number | null
+          management_activation_pending?: boolean | null
           name: string
           org_admin_id?: string | null
           organization_id?: string | null
@@ -1539,6 +1542,7 @@ export type Database = {
           provider_source?: string | null
           provider_type?: string
           rating?: number | null
+          retired_at?: string | null
           service_types?: string[] | null
           specialties?: string[] | null
           status?: string | null
@@ -1580,6 +1584,7 @@ export type Database = {
           last_availability_update?: string | null
           latitude?: number | null
           longitude?: number | null
+          management_activation_pending?: boolean | null
           name?: string
           org_admin_id?: string | null
           organization_id?: string | null
@@ -1589,6 +1594,7 @@ export type Database = {
           provider_source?: string | null
           provider_type?: string
           rating?: number | null
+          retired_at?: string | null
           service_types?: string[] | null
           specialties?: string[] | null
           status?: string | null
@@ -1970,6 +1976,7 @@ export type Database = {
       }
       organization_facility_claims: {
         Row: {
+          additional_facility_claim: boolean
           claim_note: string | null
           created_at: string
           facility_id: string
@@ -1984,6 +1991,7 @@ export type Database = {
         }
         ComputedFields: never
         Insert: {
+          additional_facility_claim?: boolean
           claim_note?: string | null
           created_at?: string
           facility_id: string
@@ -1997,6 +2005,7 @@ export type Database = {
           updated_at?: string
         }
         Update: {
+          additional_facility_claim?: boolean
           claim_note?: string | null
           created_at?: string
           facility_id?: string
@@ -3492,6 +3501,14 @@ export type Database = {
       }
     }
     Functions: {
+      _additional_claim_history_free: {
+        Args: { hid: string }
+        Returns: boolean
+      }
+      _approve_unused_hospital_retirement: {
+        Args: { hid: string; note: string; token: string }
+        Returns: Json
+      }
       _postgis_deprecate: {
         Args: { newname: string; oldname: string; version: string }
         Returns: undefined
@@ -3516,6 +3533,49 @@ export type Database = {
         Args: { ""?: string; att_name: string; tbl: unknown }
         Returns: string
       }
+      _retirement_discovery_identity_key: {
+        Args: { a: string; n: string }
+        Returns: string
+      }
+      _retirement_discovery_text: { Args: { value: string }; Returns: string }
+      _retirement_explicit_finance_ids: { Args: { j: Json }; Returns: string[] }
+      _retirement_is_org_only_finance: {
+        Args: { j: Json; n: string; oid: string }
+        Returns: boolean
+      }
+      _retirement_lock_hospitals: {
+        Args: { ids: string[] }
+        Returns: undefined
+      }
+      _retirement_review_known_blockers: {
+        Args: { hid: string }
+        Returns: Json
+      }
+      _retirement_review_lock_hospitals: {
+        Args: { ids: string[] }
+        Returns: undefined
+      }
+      _retirement_scope_refs: {
+        Args: { row_doc: Json; table_name: string }
+        Returns: string[]
+      }
+      _retirement_unused_scope_blockers: {
+        Args: { hid: string }
+        Returns: Json
+      }
+      _retirement_unused_scope_blockers_base: {
+        Args: { hid: string }
+        Returns: Json
+      }
+      _retirement_unused_scope_blockers_indirect: {
+        Args: { hid: string }
+        Returns: Json
+      }
+      _retirement_unused_scope_blockers_normalized: {
+        Args: { hid: string }
+        Returns: Json
+      }
+      _retirement_uuid_or_null: { Args: { value: string }; Returns: string }
       _st_3dintersects: {
         Args: { geom1: unknown; geom2: unknown }
         Returns: boolean
@@ -3674,6 +3734,10 @@ export type Database = {
       }
       approve_demo_cash_payment: {
         Args: { p_payment_id: string; p_request_id: string }
+        Returns: Json
+      }
+      approve_hospital_retirement_review: {
+        Args: { hid: string; note: string; token: string }
         Returns: Json
       }
       assign_ambulance_to_emergency: {
@@ -4296,6 +4360,20 @@ export type Database = {
           intent_id: string
         }[]
       }
+      list_hospital_retirement_reviews: {
+        Args: Record<PropertyKey, never>
+        Returns: {
+          approval_available: boolean
+          approval_type: string
+          facility_name: string
+          hospital_id: string
+          organization_id: string
+          ownership_changed: boolean
+          reason: string
+          request_id: string
+          requested_at: string
+        }[]
+      }
       log_user_activity: {
         Args: {
           p_action: string
@@ -4309,6 +4387,10 @@ export type Database = {
       longtransactionsenabled: {
         Args: Record<PropertyKey, never>
         Returns: boolean
+      }
+      managed_facility_identity_key: {
+        Args: { p_address: string; p_name: string }
+        Returns: string
       }
       mark_async_consult_room_read: {
         Args: { p_message_id?: string; p_room_id: string }
@@ -4627,6 +4709,22 @@ export type Database = {
       }
       reload_schema: { Args: Record<PropertyKey, never>; Returns: undefined }
       report_responder_telemetry: { Args: { p_payload: Json }; Returns: Json }
+      request_additional_hospital: {
+        Args: {
+          p_address: string
+          p_documents?: Json
+          p_existing_facility_id: string
+          p_latitude: number
+          p_longitude: number
+          p_name: string
+          p_organization_id: string
+        }
+        Returns: Json
+      }
+      request_hospital_retirement_review: {
+        Args: { expected_org: string; hid: string; note: string; token: string }
+        Returns: Json
+      }
       resolve_bed_category_quote: {
         Args: { cat: string; hid: string }
         Returns: Json
@@ -4653,6 +4751,10 @@ export type Database = {
         }
         Returns: Json
       }
+      resolve_hospital_retirement_review: {
+        Args: { decision: string; hid: string; note: string; token: string }
+        Returns: Json
+      }
       responder_accept_emergency: {
         Args: { p_request_id: string }
         Returns: Json
@@ -4668,6 +4770,10 @@ export type Database = {
       responder_decline_emergency: {
         Args: { p_reason: string; p_request_id: string }
         Returns: Json
+      }
+      retired_provider_discovery_ordinals: {
+        Args: { candidates: Json }
+        Returns: number[]
       }
       retry_payment_with_different_method: {
         Args: {
@@ -4688,6 +4794,16 @@ export type Database = {
       review_organization_verification_document: {
         Args: { p_decision: string; p_document_id: string; p_note?: string }
         Returns: Json
+      }
+      search_additional_hospital_candidates: {
+        Args: { p_organization_id: string; p_query: string }
+        Returns: {
+          action: string
+          address: string
+          id: string
+          name: string
+          verified: boolean
+        }[]
       }
       search_auth_users: {
         Args: { search_term: string }
