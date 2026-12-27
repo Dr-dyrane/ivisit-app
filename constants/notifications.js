@@ -58,6 +58,20 @@ export const getPriorityColor = (priority) => {
   }
 };
 
+// Canonical server events carry semantic tones, not native paint strings.
+export const getNotificationColor = (color, priority) => {
+  const semantic = {
+    success: '#16A34A',
+    info: '#0284C7',
+    warning: '#D97706',
+    danger: '#DC2626',
+    destructive: '#DC2626',
+  };
+  if (Object.prototype.hasOwnProperty.call(semantic, color)) return semantic[color];
+  if (typeof color === 'string' && /^#[0-9a-f]{6}$/i.test(color)) return color;
+  return getPriorityColor(priority);
+};
+
 export const getRelativeTime = (timestamp) => {
   if (!timestamp) return "";
   const now = new Date();

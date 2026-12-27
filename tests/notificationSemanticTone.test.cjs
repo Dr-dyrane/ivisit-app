@@ -1,0 +1,16 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const source = fs.readFileSync(path.join(__dirname, '../constants/notifications.js'), 'utf8');
+const scope = { COLORS: { brandPrimary: '#86100E' } };
+vm.createContext(scope);
+vm.runInContext(source.replace(/^import[^\n]+\n/m, '').replace(/export const /g, 'const ') + '\nthis.resolve = getNotificationColor;', scope);
+assert.equal(scope.resolve('success','normal'),'#16A34A');
+assert.equal(scope.resolve('info','normal'),'#0284C7');
+assert.equal(scope.resolve('warning','normal'),'#D97706');
+assert.equal(scope.resolve('danger','normal'),'#DC2626');
+assert.equal(scope.resolve('#112233','normal'),'#112233');
+assert.equal(scope.resolve('invalid','normal'),'#86100E');
+assert.equal(scope.resolve(null,'urgent'),'#EF4444');
+console.log('PASS canonical notification tone conversion');

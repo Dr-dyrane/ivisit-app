@@ -3,7 +3,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../../contexts/ThemeContext";
 import { COLORS } from "../../constants/colors";
 import * as Haptics from "expo-haptics";
-import { getNotificationIcon, getPriorityColor, getRelativeTime, NOTIFICATION_PRIORITY } from "../../constants/notifications";
+import { getNotificationIcon, getNotificationColor, getRelativeTime, NOTIFICATION_PRIORITY } from "../../constants/notifications";
 
 export default function NotificationCard({ notification, onPress, onMarkRead, onDelete, isSelectMode = false, isSelected = false, onToggleSelection }) {
   const { isDarkMode } = useTheme();
@@ -11,7 +11,7 @@ export default function NotificationCard({ notification, onPress, onMarkRead, on
 
   // Check for explicit icon/color first, then fall back to defaults
   const icon = notification.icon || getNotificationIcon(notification.type);
-  const priorityColor = notification.color || getPriorityColor(notification.priority);
+  const priorityColor = getNotificationColor(notification.color, notification.priority);
   const timeAgo = getRelativeTime(notification.timestamp);
 
   const activeBG = isSelected
