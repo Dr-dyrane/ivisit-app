@@ -566,18 +566,24 @@ CREATE TRIGGER handle_access_request_updated_at BEFORE UPDATE ON public.access_r
 -- Part of Master System Improvement Plan - Phase 2 Important System Enhancements
 
 -- 1. Validate Insurance Coverage
-CREATE OR REPLACE FUNCTION public.validate_insurance_coverage(
-    p_user_id UUID,
-    p_hospital_id UUID,
-    p_estimated_cost NUMERIC
-)
-RETURNS JSONB AS $$
+CREATE OR REPLACE FUNCTION public.validate_insurance_coverage(p_user_id uuid, p_hospital_id uuid, p_estimated_cost numeric)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO public, pg_temp
+AS $function$
 DECLARE
     v_active_policy BOOLEAN;
     v_coverage_amount NUMERIC;
     v_policy_type TEXT;
     v_result JSONB;
 BEGIN
+
+    -- Only the patient or trusted service may inspect this patient's coverage.
+    IF COALESCE(NULLIF(current_setting('request.jwt.claims', true), ''), '{}')::jsonb->>'role' IS DISTINCT FROM 'service_role'
+       AND (auth.uid() IS NULL OR auth.uid() IS DISTINCT FROM p_user_id) THEN
+        RAISE EXCEPTION 'INSURANCE_POLICY_ACCESS_DENIED' USING ERRCODE = '42501';
+    END IF;
     -- Get user's active insurance policy
     SELECT 
         is_active,
@@ -590,27 +596,11 @@ BEGIN
     ORDER BY is_default DESC, created_at DESC
     LIMIT 1;
     
-    IF NOT v_active_policy THEN
+    IF NOT COALESCE(v_active_policy, false) THEN
         RETURN jsonb_build_object(
             'covered', false,
             'error', 'No active insurance policy found',
             'code', 'NO_ACTIVE_POLICY'
-        );
-    END IF;
-    
-    -- Check if hospital is in network
-    IF NOT EXISTS (
-        SELECT 1 FROM public.insurance_network 
-        WHERE policy_id = (
-            SELECT id FROM public.insurance_policies 
-            WHERE user_id = p_user_id AND is_active = true
-            ORDER BY is_default DESC, created_at DESC LIMIT 1
-        ) AND hospital_id = p_hospital_id
-    ) THEN
-        RETURN jsonb_build_object(
-            'covered', false,
-            'error', 'Hospital not in insurance network',
-            'code', 'OUT_OF_NETWORK'
         );
     END IF;
     
@@ -636,7 +626,10 @@ BEGIN
     
     RETURN v_result;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$function$;
+
+REVOKE ALL ON FUNCTION public.validate_insurance_coverage(UUID, UUID, NUMERIC) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.validate_insurance_coverage(UUID, UUID, NUMERIC) TO authenticated, service_role;
 
 -- 2. Process Insurance Claim
 CREATE OR REPLACE FUNCTION public.process_insurance_claim(
@@ -737,15 +730,22 @@ GRANT EXECUTE ON FUNCTION public.process_insurance_claim(UUID, UUID, UUID, NUMER
     TO service_role;
 
 -- 3. Get Insurance Policies
-CREATE OR REPLACE FUNCTION public.get_insurance_policies(
-    p_user_id UUID,
-    p_include_inactive BOOLEAN DEFAULT false
-)
-RETURNS JSONB AS $$
+CREATE OR REPLACE FUNCTION public.get_insurance_policies(p_user_id uuid, p_include_inactive boolean DEFAULT false)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO public, pg_temp
+AS $function$
 DECLARE
     v_policies JSONB;
     v_result JSONB;
 BEGIN
+
+    -- Only the patient or trusted service may inspect this patient's coverage.
+    IF COALESCE(NULLIF(current_setting('request.jwt.claims', true), ''), '{}')::jsonb->>'role' IS DISTINCT FROM 'service_role'
+       AND (auth.uid() IS NULL OR auth.uid() IS DISTINCT FROM p_user_id) THEN
+        RAISE EXCEPTION 'INSURANCE_POLICY_ACCESS_DENIED' USING ERRCODE = '42501';
+    END IF;
     -- Get user's insurance policies
     SELECT jsonb_agg(
         jsonb_build_object(
@@ -758,20 +758,22 @@ BEGIN
             'is_default', is_default,
             'created_at', created_at,
             'updated_at', updated_at
-        )
+        ) ORDER BY is_default DESC NULLS LAST, created_at DESC
     ) INTO v_policies
     FROM public.insurance_policies 
     WHERE user_id = p_user_id 
-    AND (p_include_inactive OR is_active = true)
-    ORDER BY is_default DESC, created_at DESC;
+    AND (p_include_inactive OR is_active = true);
     
     v_result := jsonb_build_object(
         'success', true,
-        'policies', v_policies,
+        'policies', COALESCE(v_policies, '[]'::jsonb),
         'user_id', p_user_id,
         'retrieved_at', NOW()
     );
     
     RETURN v_result;
 END;
-$$ LANGUAGE plpgsql STABLE SECURITY DEFINER;
+$function$;
+
+REVOKE ALL ON FUNCTION public.get_insurance_policies(UUID, BOOLEAN) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.get_insurance_policies(UUID, BOOLEAN) TO authenticated, service_role;
