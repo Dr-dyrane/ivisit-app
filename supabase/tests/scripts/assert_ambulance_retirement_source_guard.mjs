@@ -1,0 +1,25 @@
+/* Deterministic source and canonical parity guard. No remote connection. */
+import {readFileSync,readdirSync} from 'node:fs';import assert from 'node:assert/strict';
+const read=p=>readFileSync(p,'utf8').replace(/^\uFEFF/,'').replace(/\r/g,'');
+const dir='supabase/docs/ambulance-retirement/',m='supabase/migrations/';
+const candidate=read(dir+'AMBULANCE_RETIREMENT_RELEASE_CANDIDATE.sql');
+const logistics=read(m+'20260219000300_logistics.sql'),security=read(m+'20260219000700_security.sql'),core=read(m+'20260219010000_core_rpcs.sql');
+assert.equal(readdirSync(m).filter(f=>f.endsWith('.sql')).length,11);
+assert.equal((candidate.match(/ALTER TABLE public\.ambulances ADD COLUMN IF NOT EXISTS retired_at timestamptz/g)||[]).length,1);
+assert(!/CREATE TABLE|ALTER TYPE|DROP TABLE|DELETE FROM public\.(emergency_requests|emergency_responder_assignments|ambulances)/i.test(candidate));
+assert(logistics.includes("ADD COLUMN IF NOT EXISTS retired_at timestamptz;"));
+assert(security.includes("REVOKE DELETE,TRUNCATE ON public.ambulances FROM PUBLIC,anon,authenticated;"));
+const fence=read(dir+'ambulance-retirement-fence.candidate.sql');
+const command=read(dir+'ambulance-retirement-command.candidate.sql').trim();
+assert(core.includes(fence.slice(fence.indexOf('-- Reserved, immutable')).trim()));
+assert(core.includes(command));
+assert(candidate.includes(command));
+assert(candidate.includes("RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $$\nDECLARE owner_name name;"));
+assert(candidate.includes("AMBULANCE_RETIREMENT_AUTHORITY_REQUIRED"));
+assert(candidate.includes("AFTER INSERT OR UPDATE\nON public.emergency_requests"));
+assert(candidate.includes("AFTER INSERT OR UPDATE\nON public.ambulance_staff_assignments"));
+assert(candidate.includes("AFTER INSERT OR UPDATE\nON public.emergency_responder_assignments"));
+assert(candidate.includes("v_status_ready := v_status_ready AND v_ambulance.retired_at IS NULL"));
+assert(candidate.includes("a.retired_at IS NULL"));
+assert(candidate.includes("GRANT EXECUTE ON FUNCTION public.retire_ambulance(uuid,timestamptz) TO authenticated"));
+console.log('PASS canonical 11 pillars, one additive field, no new tables/status enums, exact marker/receipt/reference/grant guards');

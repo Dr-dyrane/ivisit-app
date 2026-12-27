@@ -1,0 +1,28 @@
+{
+  "run": "ecaafa9c-c9d1-4cac-8318-5f8ceaf98181",
+  "ids": {
+    "own": "74e19f19-de50-f7f8-f000-61abbdd9d613",
+    "cross": "4fa6aa48-fc1c-893e-7ada-99c57e7dddcc",
+    "admin": "c5534958-2d1b-3ab3-538f-364873eb7a7f",
+    "driver": "cbc0f057-59ab-4462-cda8-d9c4d6e85997",
+    "patient": "851e603b-4b33-2b8d-03a5-eb8c78b792d8",
+    "org": "6a11c241-ac0a-77fc-4c13-58e31dc769ff",
+    "org2": "6f680073-bd16-b687-9681-269624b575e4",
+    "hospital": "5a858f39-d2d3-8df7-a9d0-418a94fd9a17",
+    "unit": "201c518b-e07e-9a70-8a2c-965684971246",
+    "active_unit": "059987a8-3ebe-c0b5-0ef9-f3a82aef2447",
+    "request": "867db14d-406e-cd2f-ef9d-ee0d58501bd0",
+    "active_request": "1c0d4941-0821-246a-0543-0e866efbe1e5",
+    "assignment": "3f1685a5-19f1-99bd-0a10-832f9e47a24b"
+  },
+  "candidateSHA256": "08c96c62a1b4a07b0ccfb24d50c965156cba17d9902c0bc656f5fcd112b9bcb1",
+  "rollbackSHA256": "1f57f77d9278abce42516ff66a43253353878432d76625be3619fc72987688e2",
+  "baseline": {
+    "nearby_ambulances(double precision,double precision,integer)": "ab42eab9d546431dfb61f33299f4cb92",
+    "ambulance_dispatch_readiness_snapshot(uuid,uuid)": "5c938761ed79a13002661acd6a432ca8",
+    "staff_ambulance_responder(uuid,uuid)": "d68306d08ecbb4ba5b752c9c39862323",
+    "offer_responder_assignment(uuid,uuid,uuid,text)": "076536b6950554058ed1d61eade586d0"
+  },
+  "syntheticOnly": true,
+  "projectRef": "dlwtcmhdzoklveihuhjf"
+}

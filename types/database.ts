@@ -224,6 +224,7 @@ export type Database = {
           location_received_at: string | null
           organization_id: string | null
           profile_id: string | null
+          retired_at: string | null
           status: string | null
           telemetry_lease_expires_at: string | null
           telemetry_sequence: number
@@ -249,6 +250,7 @@ export type Database = {
           location_received_at?: string | null
           organization_id?: string | null
           profile_id?: string | null
+          retired_at?: string | null
           status?: string | null
           telemetry_lease_expires_at?: string | null
           telemetry_sequence?: number
@@ -274,6 +276,7 @@ export type Database = {
           location_received_at?: string | null
           organization_id?: string | null
           profile_id?: string | null
+          retired_at?: string | null
           status?: string | null
           telemetry_lease_expires_at?: string | null
           telemetry_sequence?: number
@@ -4464,6 +4467,10 @@ export type Database = {
       }
       reload_schema: { Args: never; Returns: undefined }
       report_responder_telemetry: { Args: { p_payload: Json }; Returns: Json }
+      retire_ambulance: {
+        Args: { p_ambulance_id: string; p_expected_updated_at: string }
+        Returns: Json
+      }
       resolve_currency_for_country: {
         Args: { p_country_code: string }
         Returns: string

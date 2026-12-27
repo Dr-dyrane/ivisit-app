@@ -144,10 +144,16 @@ const checks = [
       'organization_id = p_get_current_org_id()',
       'organization_id is null',
     ])})
-    AND (${policyIncludes('public', 'ambulances', 'Org Admins delete idle ambulances', [
-      "actor.role = 'org_admin'",
-      'organization_id is null',
-      'current_call is null',
+    AND NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'ambulances' AND policyname = 'Org Admins delete idle ambulances')
+    AND NOT has_table_privilege('authenticated','public.ambulances','DELETE')
+    AND NOT has_table_privilege('anon','public.ambulances','DELETE')
+    AND (${functionPrivileges('public.retire_ambulance(uuid,timestamptz)', { serviceRole: false })})
+    AND NOT has_function_privilege('service_role','public.retire_ambulance(uuid,timestamptz)','EXECUTE')
+    AND (${functionIncludes('public.retire_ambulance(uuid,timestamptz)', [
+      'v_actor_org is distinct from v_org',
+      'v_onboarding is distinct from',
+      'verification_status=',
+      'ambulance_retirement_blocked',
     ])})`
   ),
   check(

@@ -1,0 +1,30 @@
+{
+  "phase": "preflight",
+  "project": "dlwtcmhdzoklveihuhjf",
+  "candidateSHA256": "08c96c62a1b4a07b0ccfb24d50c965156cba17d9902c0bc656f5fcd112b9bcb1",
+  "deploySHA256": "cb9cc119cd70dd858d5dece1046e0afa13799f77eceefc23bf574cde8f5ea8d5",
+  "installedFixtureSHA256": "0f8e6e872a840dfdb8ed29a2b6a4a5c4429b4ebfc0457afcd766539c185094bb",
+  "at": "2026-12-26T22:33:28.745Z",
+  "baseline": "AMBULANCE_BASELINE_PASS",
+  "residueBefore": {
+    "auth": 0,
+    "orgs": 0,
+    "audit": 0,
+    "staff": 0,
+    "units": 0,
+    "visits": 0,
+    "mappings": 0,
+    "payments": 0,
+    "profiles": 0,
+    "requests": 0,
+    "hospitals": 0,
+    "assignments": 0,
+    "org_wallets": 0,
+    "transitions": 0,
+    "notifications": 0,
+    "retired_marker": false,
+    "migration_count": 11,
+    "patient_wallets": 0,
+    "retire_receiver": false
+  }
+}

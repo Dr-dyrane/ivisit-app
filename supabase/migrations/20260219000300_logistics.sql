@@ -1051,3 +1051,8 @@ REVOKE ALL ON FUNCTION public.calculate_ambulance_eta(UUID, NUMERIC, NUMERIC)
     FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.calculate_ambulance_eta(UUID, NUMERIC, NUMERIC)
     TO service_role;
+
+-- BEGIN VERIFIED AMBULANCE RETIREMENT COLUMN
+ALTER TABLE public.ambulances ADD COLUMN IF NOT EXISTS retired_at timestamptz;
+COMMENT ON COLUMN public.ambulances.retired_at IS 'Permanent retirement marker; status offline alone is reversible. Historical identity retained.';
+-- END VERIFIED AMBULANCE RETIREMENT COLUMN

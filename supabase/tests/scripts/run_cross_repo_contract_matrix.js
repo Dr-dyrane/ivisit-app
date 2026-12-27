@@ -8,21 +8,23 @@ const { createClient } = require('@supabase/supabase-js');
 dotenv.config({ path: '.env.local' });
 dotenv.config({ path: '.env' });
 
+const SELF_TEST = process.argv.includes('--self-test');
 const supabaseUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
 const serviceRoleKey =
   process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.EXPO_PUBLIC_SUPABASE_SERVICE_ROLE_KEY;
 
-if (!supabaseUrl || !serviceRoleKey) {
+if (!SELF_TEST && (!supabaseUrl || !serviceRoleKey)) {
   console.error('[cross-repo-contract-matrix] Missing Supabase credentials (.env/.env.local).');
   process.exit(1);
 }
 
-const supabase = createClient(supabaseUrl, serviceRoleKey, {
+const supabase = SELF_TEST ? null : createClient(supabaseUrl, serviceRoleKey, {
   auth: { persistSession: false, autoRefreshToken: false },
 });
 
 const ROOT = process.cwd();
-const CONSOLE_ROOT = path.resolve(ROOT, '..', 'ivisit-console', 'frontend', 'src');
+const CONSOLE_PROJECT_ROOT = path.resolve(process.env.IVISIT_CONSOLE_ROOT || path.join(ROOT, '..', 'ivisit-console'));
+const CONSOLE_ROOT = path.join(CONSOLE_PROJECT_ROOT, 'frontend', 'src');
 const APP_SCAN_DIRS = ['app', 'screens', 'services', 'contexts', 'components', 'providers', 'hooks'];
 const EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx']);
 const TYPES_CANDIDATES = [
@@ -525,6 +527,49 @@ function extractTopLevelObjectKeys(objectText) {
   return keys;
 }
 
+// RPC property recognition only at member boundaries, not value-expression colons.
+function extractRpcObjectKeys(objectText) {
+  if (!objectText || objectText[0] !== '{') return [];
+  const keys = [];
+  for (const member of splitTopLevelComma(objectText.slice(1, -1))) {
+    const trimmed = member.trim().replace(/^(?:(?:\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)\s*)+/, '');
+    const match = /^(?:([A-Za-z_$][\w$]*)|(['"])([A-Za-z_$][\w$]*)\2)\s*:/.exec(trimmed);
+    if (match) keys.push(match[1] || match[3]);
+    else if (/^[A-Za-z_$][\w$]*$/.test(trimmed)) keys.push(trimmed);
+    // Computed/spread/dynamic objects still rely on typed signatures; never
+    // classify an expression's value as a literal RPC argument.
+  }
+  return [...new Set(keys)];
+}
+
+// Explicitly prove the one independently routed synthetic command. Never
+// classify another caller or a live endpoint by name prefix alone.
+function proveDemoOnlyRpc(filePath, content, rpc, callIndex, read = safeRead, root = CONSOLE_ROOT) {
+  if (rpc !== 'get_demo_hospital_create_candidates') return null;
+  const rel = 'components/pages/hospitals/hospitalCreatePreviewService.js';
+  if (path.resolve(filePath) !== path.resolve(root, rel)) return null;
+  const exactCall = /export async function previewHospitalSearch\(profile, query\)\s*\{\s*assertPreview\(profile\);\s*const \{data,error\}=await supabase\.rpc\('get_demo_hospital_create_candidates',\s*\{p_organization_id:profile\.organization_id,p_query:query\}\);/.exec(content);
+  if (!exactCall || callIndex < exactCall.index || callIndex >= exactCall.index + exactCall[0].length ||
+      !/if\s*\(!canPreviewHospitalCreate\(demoPreviewEnabled,profile\)\)\s*throw Error/.test(content)) return null;
+  const modelPath = 'components/pages/hospitals/hospitalCreateModel.js';
+  const transportPath = 'lib/supabase.js';
+  const storePath = 'demo/recoveredDemoStore.js';
+  const handlerPath = 'demo/hospitalCreateFixture.js';
+  const model = read(path.join(root, modelPath));
+  const transport = read(path.join(root, transportPath));
+  const store = read(path.join(root, storePath));
+  const handler = read(path.join(root, handlerPath));
+  if (!/canPreviewHospitalCreate\s*=\s*\(demo, profile\)\s*=>\s*Boolean\(demo\s*&&/.test(model) ||
+      !/const liveClient\s*=\s*demoPreviewEnabled\s*\?\s*null\s*:\s*createClient/.test(transport) ||
+      !/createClient\('https:\/\/console-demo\.invalid','isolated-demo-only'/.test(transport) ||
+      !/global:\{fetch:store\.fetchLocal\}/.test(transport) ||
+      !/if\(demoPreviewEnabled&&!isolatedClient\)throw/.test(transport) ||
+      !/if\s*\(\["get_demo_hospital_create_candidates","request_additional_hospital"\]\.includes\(e\)\)[\s\S]{0,140}handleDemoHospitalCreate\(e,t,u,_\)/.test(store) ||
+      !/if\(command==='get_demo_hospital_create_candidates'\)\{/.test(handler)) return null;
+  return { rpc, proof: [rel, modelPath, transportPath, storePath, handlerPath], reason: 'Fail-closed Demo-only predicate, isolated fetch transport and local command handler verified' };
+}
+const demoOnlyRpcReferences = [];
+
 function extractWritePayloadAnalysis(windowText, fnName, minCallIndex = 0) {
   const keys = [];
   let hasUnknownShape = false;
@@ -836,7 +881,7 @@ function resolveTableMetaFromTypes(tableName, typeFiles) {
 
 function classifySource(filePath) {
   if (filePath.startsWith(ROOT)) return 'app';
-  if (filePath.startsWith(path.resolve(ROOT, '..', 'ivisit-console'))) return 'console';
+  if (filePath.startsWith(CONSOLE_PROJECT_ROOT)) return 'console';
   return 'unknown';
 }
 
@@ -915,6 +960,8 @@ function scanFileForUsage(filePath, tableUsageMap, rpcUsageMap) {
   while ((match = rpcRe.exec(content)) !== null) {
     const rpc = match[1];
     const line = indexToLine(content, match.index);
+    const demoProof = proveDemoOnlyRpc(filePath, content, rpc, match.index);
+    if (demoProof) { demoOnlyRpcReferences.push({ ...demoProof, file: toRelPath(filePath), line }); continue; }
     if (!rpcUsageMap.has(rpc)) rpcUsageMap.set(rpc, makeEmptyRpcUsage(rpc));
     const usage = rpcUsageMap.get(rpc);
     usage.references.push({ file: filePath, line, source });
@@ -925,7 +972,7 @@ function scanFileForUsage(filePath, tableUsageMap, rpcUsageMap) {
       if (args.length >= 2) {
         const secondArg = args[1] || '';
         const objectText = extractFirstObjectLiteral(secondArg, 0);
-        const argKeys = extractTopLevelObjectKeys(objectText);
+        const argKeys = extractRpcObjectKeys(objectText);
         for (const key of argKeys) usage.argKeys.add(key);
       }
     }
@@ -1100,7 +1147,7 @@ async function probeTableColumns(table, columns) {
   for (let i = 0; i < maxLoops; i += 1) {
     if (remaining.length === 0) break;
     const selectExpr = remaining.join(',');
-    const { error } = await supabase.from(table).select(selectExpr).limit(1);
+    const { error } = await supabase.from(table).select(selectExpr).limit(0);
     if (!error) break;
 
     const missingCol = parseMissingColumnFromError(error);
@@ -1118,8 +1165,36 @@ async function probeTableColumns(table, columns) {
   return probe;
 }
 
+// This is a schema/signature gate, NOT a business RPC execution suite.
+// Query the linked PostgreSQL catalog using the existing restricted SQL
+// receiver; never invoke a referenced mutator (even with null/default args).
+let rpcCatalogPromise;
+function fetchRpcCatalog() {
+  if (!rpcCatalogPromise) rpcCatalogPromise = (async () => {
+    const sql = "DO $$ DECLARE j jsonb;BEGIN SELECT jsonb_agg(jsonb_build_object('name',p.proname,'keys',CASE WHEN p.proargmodes IS NULL THEN COALESCE(p.proargnames[1:p.pronargs],ARRAY[]::text[]) ELSE ARRAY(SELECT a.name FROM unnest(p.proargnames,p.proargmodes) WITH ORDINALITY AS a(name,mode,ord) WHERE a.mode IN ('i','b','v') ORDER BY a.ord) END,'required',p.pronargs-p.pronargdefaults,'input_count',p.pronargs,'executable',has_function_privilege('service_role',p.oid,'EXECUTE'))) INTO j FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.prokind='f'; RAISE EXCEPTION 'RPC_READ_ONLY_CATALOG:%',j; END $$;";
+    const { data, error } = await supabase.rpc('exec_sql', {sql});
+    if (error) throw new Error(error.message);
+    const raw = String(data?.error || '');
+    if (!raw.startsWith('RPC_READ_ONLY_CATALOG:')) throw new Error('Catalog receipt not returned');
+    return JSON.parse(raw.slice('RPC_READ_ONLY_CATALOG:'.length));
+  })();
+  return rpcCatalogPromise;
+}
+function catalogSignatureMatches(f, name, keys) {
+  return f.name === name && f.input_count === f.keys.length &&
+    keys.every(key => f.keys.includes(key)) &&
+    f.keys.slice(0, f.required).every(key => keys.includes(key));
+}
+async function probeRpcCatalog(name, payload) {
+  const keys = Object.keys(payload);
+  const candidates = (await fetchRpcCatalog()).filter(f => catalogSignatureMatches(f, name, keys));
+  if (!candidates.length) return {error:{code:'PGRST202',message:'Could not find the function by catalog signature'}};
+  if (!candidates.some(f=>f.executable)) return {error:{code:'42501',message:'Signature exists; service role is not authorized to execute'}};
+  return {error:null};
+}
+
 async function probeRpc(name) {
-  const { error } = await supabase.rpc(name, {});
+  const { error } = await probeRpcCatalog(name, {});
   if (!error) {
     return { rpc: name, exists: true, status: 'ok', error: null };
   }
@@ -1141,7 +1216,7 @@ async function probeRpcWithArgs(name, observedArgKeys, typedArgKeys) {
       ? Object.fromEntries(keys.map((key) => [key, null]))
       : {};
 
-    const { error } = await supabase.rpc(name, payload);
+    const { error } = await probeRpcCatalog(name, payload);
     if (!error) {
       return { exists: true, status: 'ok', error: null };
     }
@@ -1466,6 +1541,7 @@ async function run() {
     console_files: consoleFiles.length,
     referenced_tables: tables.length,
     referenced_rpcs: rpcs.length,
+    proven_demo_only_rpc_references: demoOnlyRpcReferences.length,
     missing_tables: missingTables.length,
     tables_with_missing_columns: tablesWithMissingColumns.length,
     tables_with_missing_required_insert_columns: tablesWithMissingRequiredInsertColumns.length,
@@ -1523,6 +1599,8 @@ async function run() {
     source: 'run_cross_repo_contract_matrix.js',
     supabase_url: supabaseUrl,
     summary,
+    probe_mode: 'read-only PostgreSQL catalog signatures and HTTP no-row table projections; runtime/RLS behavior separately tested',
+    proven_demo_only_rpc_references: demoOnlyRpcReferences,
     severity,
     missing_tables: missingTables,
     tables_with_missing_columns: tablesWithMissingColumns,
@@ -1552,7 +1630,29 @@ async function run() {
   }
 }
 
-run().catch((error) => {
+function selfTest() {
+  const assert = require('node:assert/strict');
+  assert.deepEqual(extractRpcObjectKeys('{p_expected_fallback:preview?null:fallback,p_hospital_id:id,p_preview:preview}'), ['p_expected_fallback','p_hospital_id','p_preview']);
+  assert.deepEqual(extractRpcObjectKeys('{a:foo({nested:1}, cond?null:x), "quoted": {inner: 2}, shorthand, /*comment*/ other: [1,2]}'), ['a','quoted','shorthand','other']);
+  assert.deepEqual(extractRpcObjectKeys('{wrong_argument: null}'), ['wrong_argument']);
+  const entry = {name:'retire',keys:['id','stamp'],required:2,input_count:2,executable:false};
+  assert.equal(catalogSignatureMatches(entry,'retire',['id','stamp']),true);
+  assert.equal(catalogSignatureMatches(entry,'retire',['id']),false);
+  assert.equal(catalogSignatureMatches(entry,'retire',['id','stamp','bad']),false);
+  assert.equal(catalogSignatureMatches({...entry,required:1},'retire',['id']),true);
+  const file = path.join(CONSOLE_ROOT,'components/pages/hospitals/hospitalCreatePreviewService.js');
+  const content = safeRead(file);
+  if (!content) throw Error('Console Demo evidence source required for self-test');
+  const index = content.indexOf(".rpc('get_demo_hospital_create_candidates'");
+  assert.ok(proveDemoOnlyRpc(file,content,'get_demo_hospital_create_candidates',index));
+  assert.equal(proveDemoOnlyRpc(file,content.replace('assertPreview(profile);','// missing guard'),'get_demo_hospital_create_candidates',index),null);
+  assert.equal(proveDemoOnlyRpc(path.join(CONSOLE_ROOT,'different.js'),content,'get_demo_hospital_create_candidates',index),null);
+  assert.equal(proveDemoOnlyRpc(file,content,'request_additional_hospital',index),null);
+  assert.equal(proveDemoOnlyRpc(file,content,'get_demo_hospital_create_candidates',index,p=>p.endsWith('supabase.js')?'':safeRead(p)),null);
+  console.log('[cross-repo-contract-matrix] SELF-TEST PASS: member boundaries, stale/missing args, no execute privilege false-negative, and strict Demo evidence negative cases');
+}
+if (SELF_TEST) selfTest();
+else run().catch((error) => {
   console.error('[cross-repo-contract-matrix] Failed:', error);
   process.exit(1);
 });
