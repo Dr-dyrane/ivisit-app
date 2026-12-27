@@ -373,6 +373,58 @@ BEFORE INSERT OR UPDATE OR DELETE ON public.support_tickets
 FOR EACH ROW EXECUTE FUNCTION public.guard_support_ticket_owner_authority();
 -- END SUPPORT_TICKET_OWNER_AUTHORITY
 
+-- BEGIN SUPPORT_TICKET_STATUS_NOTIFICATION
+-- The owner authority guard runs before this producer. Status changes belong
+-- to support operators; edits, assignment, new submissions and deleted owners
+-- are not lifecycle notifications.
+CREATE OR REPLACE FUNCTION public.notify_support_ticket_status_change()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public
+AS $support_notification$
+DECLARE
+    v_title text;
+    v_message text;
+BEGIN
+    IF NEW.status IS NOT DISTINCT FROM OLD.status
+       OR NEW.user_id IS NULL
+       OR NEW.user_id IS DISTINCT FROM OLD.user_id
+       OR NEW.id IS DISTINCT FROM OLD.id THEN
+        RETURN NEW;
+    END IF;
+    CASE NEW.status
+        WHEN 'in_progress' THEN
+            v_title := 'Support is on it';
+            v_message := 'Your support request is being reviewed.';
+        WHEN 'resolved' THEN
+            v_title := 'Support request resolved';
+            v_message := 'Your support request has been marked resolved.';
+        WHEN 'closed' THEN
+            v_title := 'Support request closed';
+            v_message := 'Your support request has been closed.';
+        WHEN 'open' THEN
+            v_title := 'Support request reopened';
+            v_message := 'Your support request is open again.';
+        ELSE RETURN NEW;
+    END CASE;
+    PERFORM public.emit_canonical_notification(
+        'support_ticket:' || NEW.id || ':status:' || NEW.status || ':' ||
+            (EXTRACT(EPOCH FROM NEW.updated_at) * 1000000)::bigint,
+        NEW.user_id, 'support', v_title, v_message, 'normal', 'view_ticket', NEW.id,
+        jsonb_build_object('id', NEW.id, 'ticketId', NEW.id),
+        jsonb_build_object('eventName', 'support.status.' || NEW.status,
+            'ticketId', NEW.id, 'status', NEW.status),
+        'headset-outline', CASE WHEN NEW.status = 'resolved' THEN 'success' ELSE 'info' END
+    );
+    RETURN NEW;
+END;
+$support_notification$;
+REVOKE ALL ON FUNCTION public.notify_support_ticket_status_change() FROM PUBLIC, anon, authenticated;
+DROP TRIGGER IF EXISTS on_support_ticket_status_notification ON public.support_tickets;
+CREATE TRIGGER on_support_ticket_status_notification
+AFTER UPDATE OF status ON public.support_tickets
+FOR EACH ROW WHEN (OLD.status IS DISTINCT FROM NEW.status)
+EXECUTE FUNCTION public.notify_support_ticket_status_change();
+-- END SUPPORT_TICKET_STATUS_NOTIFICATION
+
 CREATE TABLE IF NOT EXISTS public.support_faqs (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     question TEXT NOT NULL,
