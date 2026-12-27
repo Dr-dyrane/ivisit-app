@@ -23,3 +23,5 @@ Exact rollback-tested DDL applied atomically to the linked project. Both anonymo
 
 ## Support owner lifecycle authority candidate
 Existing owner/admin row policy retained; direct status/assignment/owner/org changes and owner deletion are blocked by a row trigger, preserving owner create, text/category/priority edits and genuine admin/service actions. Synthetic rollback proof executed against exact linked catalog; both existing platform admin and service roles verified, no support or patient rows touched. Requester priority remains an intentional input, not verified clinical triage.
+
+Installed: exact rollback-tested trigger applied atomically, positive/negative synthetic checks repeated, live catalog confirms enabled trigger and no direct anonymous/authenticated execute access. Zero real ticket/patient mutations. Existing owner/admin RLS unchanged.
