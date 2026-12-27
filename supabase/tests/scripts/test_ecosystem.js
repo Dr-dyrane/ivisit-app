@@ -737,13 +737,16 @@ async function phase10_insurance() {
 
     // Test get_insurance_policies RPC
     try {
-        const { data, error } = await anon.rpc('get_insurance_policies', { p_user_id: state.patientUserId });
+        const { error: anonError } = await createClient(SUPABASE_URL, ANON_KEY, { auth: { persistSession: false, autoRefreshToken: false } }).rpc('get_insurance_policies', { p_user_id: state.patientUserId });
+        if (!anonError) { fail('10B anonymous insurance read', 'Unexpected access'); return; }
+        if (!svc) { warn('10B trusted insurance read', 'Service fixture not available'); return; }
+        const { data, error } = await svc.rpc('get_insurance_policies', { p_user_id: state.patientUserId });
         if (error && error.message.includes('does not exist')) {
             warn('10B get_insurance_policies RPC', 'Function does not exist — needs to be added to core_rpcs pillar');
         } else if (error) {
             fail('10B get_insurance_policies', error);
         } else {
-            pass('10B get_insurance_policies RPC', `${data?.length || 0} policies`);
+            pass('10B get_insurance_policies RPC', `${data?.policies?.length || 0} policies`);
         }
     } catch (e) { warn('10B get_insurance_policies RPC', e.message); }
 }

@@ -17,3 +17,6 @@ Read App-owned 11 pillars, CONTRIBUTING, Git history, installed function/ACL/RLS
 
 ## Release boundary
 Console v1.0.53 non-map exists independently. Map is separate provider experience; do not deploy map experiments or backend unverified commands in stable release. This candidate is a narrow privacy remediation and no business-state mutation.
+
+## Installed narrow privacy remediation
+Exact rollback-tested DDL applied atomically to the linked project. Both anonymous RPC calls were denied via the live API and service synthetic empty read passed. No data rows were changed. The financial verification gate remains separate.

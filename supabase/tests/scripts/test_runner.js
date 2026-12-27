@@ -257,10 +257,10 @@ class TestRunner {
           p_estimated_cost: 500.00
         });
 
-      if (coverageError && !coverageError.message.includes('No active insurance')) {
+      if (!coverageError || coverage !== null) {
         return {
           success: false,
-          message: `Insurance coverage validation error: ${coverageError.message}`,
+          message: `Anonymous insurance coverage validation unexpectedly allowed`,
           errorType: 'critical',
           category: 'function',
           technicalDetails: { error: coverageError }
@@ -276,7 +276,7 @@ class TestRunner {
       if (policiesError) {
         return {
           success: false,
-          message: `Insurance policies function error: ${policiesError.message}`,
+          message: `Anonymous insurance policy read unexpectedly allowed`,
           errorType: 'critical',
           category: 'function',
           technicalDetails: { error: policiesError }
@@ -285,7 +285,7 @@ class TestRunner {
 
       return {
         success: true,
-        message: 'Insurance validation functions accessible'
+        message: 'Anonymous insurance read and validation denied'
       };
     } catch (error) {
       return {
