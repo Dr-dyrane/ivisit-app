@@ -723,12 +723,13 @@ DECLARE
     v_target public.profiles%ROWTYPE;
     v_requested_role TEXT;
     v_requested_org_id UUID;
+    v_requested_provider_type TEXT;
 BEGIN
     SELECT role, organization_id INTO v_actor_role, v_actor_org_id
     FROM public.profiles
     WHERE id = auth.uid();
 
-    IF auth.uid() IS NULL OR v_actor_role NOT IN ('admin', 'org_admin') THEN
+    IF auth.uid() IS NULL OR COALESCE(v_actor_role, '') NOT IN ('admin', 'org_admin') THEN
         RAISE EXCEPTION 'Unauthorized';
     END IF;
 
@@ -753,6 +754,12 @@ BEGIN
         ELSE v_target.organization_id
     END;
 
+    v_requested_provider_type := CASE
+        WHEN (profile_data->>'provider_type') = '' THEN NULL
+        WHEN (profile_data->>'provider_type') IS NOT NULL THEN profile_data->>'provider_type'
+        ELSE v_target.provider_type
+    END;
+
     IF v_requested_org_id IS NOT NULL
        AND NOT EXISTS (SELECT 1 FROM public.organizations WHERE id = v_requested_org_id) THEN
         RAISE EXCEPTION 'Organization scope is invalid';
@@ -774,6 +781,18 @@ BEGIN
         END IF;
     END IF;
     
+    -- Doctor linkage owns historical visits and live care responsibilities.
+    -- Generic account editing cannot transfer or revoke this identity without
+    -- an explicitly approved continuity workflow. No effect on nonlinked
+    -- accounts, unchanged identity fields, or ordinary profile/BVN edits.
+    IF (
+        COALESCE(v_requested_role, v_target.role) IS DISTINCT FROM v_target.role
+        OR v_requested_provider_type IS DISTINCT FROM v_target.provider_type
+        OR v_requested_org_id IS DISTINCT FROM v_target.organization_id
+    ) AND EXISTS (SELECT 1 FROM public.doctors d WHERE d.profile_id = v_target.id) THEN
+        RAISE EXCEPTION 'DOCTOR_IDENTITY_CONTINUITY_REQUIRED' USING ERRCODE = '42501';
+    END IF;
+
     UPDATE public.profiles
     SET
         full_name = COALESCE(profile_data->>'full_name', full_name),

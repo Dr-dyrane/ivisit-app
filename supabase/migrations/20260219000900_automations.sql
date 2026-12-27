@@ -99,6 +99,8 @@ RETURNS TRIGGER AS $$
 DECLARE
     v_name TEXT;
     v_hospital_id UUID;
+    v_candidate_facility_ids UUID[];
+    v_existing_doctor BOOLEAN;
 BEGIN
     IF NEW.role = 'provider' AND NEW.provider_type = 'doctor' THEN
         v_name := NULLIF(BTRIM(COALESCE(NEW.full_name, '')), '');
@@ -109,17 +111,34 @@ BEGIN
             v_name := COALESCE(NULLIF(SPLIT_PART(COALESCE(NEW.email, ''), '@', 1), ''), 'Doctor');
         END IF;
 
-        -- Preserve existing doctor.hospital_id if already set; otherwise infer from the provider's organization.
+        -- Preserve an existing explicit association, including an unassigned row.
+        -- Ordinary profile edits must not infer a different facility.
         SELECT d.hospital_id INTO v_hospital_id
         FROM public.doctors d
         WHERE d.profile_id = NEW.id;
+        v_existing_doctor := FOUND;
 
-        IF v_hospital_id IS NULL AND NEW.organization_id IS NOT NULL THEN
-            SELECT h.id INTO v_hospital_id
+        IF NOT v_existing_doctor AND NEW.organization_id IS NOT NULL THEN
+            -- Only infer a sole verified, operational clinical facility in the
+            -- approved organization. No arbitrary oldest-facility selection.
+            -- The lifecycle columns are installed in 0100 on fresh bootstrap;
+            -- row JSON lookup keeps the earlier 0009 donor order compatible.
+            SELECT array_agg(h.id ORDER BY h.id) INTO v_candidate_facility_ids
             FROM public.hospitals h
+            JOIN public.organizations o ON o.id = h.organization_id
             WHERE h.organization_id = NEW.organization_id
-            ORDER BY h.created_at ASC, h.id ASC
-            LIMIT 1;
+              AND o.is_active IS TRUE
+              AND o.verification_status = 'verified'
+              AND h.verified IS TRUE
+              AND h.verification_status IN ('verified', 'partner')
+              AND h.provider_type IN ('hospital', 'clinic')
+              AND h.status IN ('available', 'busy', 'full')
+              AND to_jsonb(h)->>'retired_at' IS NULL
+              AND COALESCE((to_jsonb(h)->>'management_activation_pending')::boolean, false) IS FALSE;
+
+            IF cardinality(v_candidate_facility_ids) = 1 THEN
+                v_hospital_id := v_candidate_facility_ids[1];
+            END IF;
         END IF;
 
         -- Mark identity changes as profile-owned so the doctors-table guard can
