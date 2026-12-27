@@ -28,3 +28,5 @@ Installed: exact rollback-tested trigger applied atomically, positive/negative s
 
 ## Staff identity continuity candidate
 Recovered historical 62117630 existing RPC and profile sync change; added NULL actor-role denial (previous NOT IN check admitted missing profile). Disposable PGlite fixture passed all owner/scope, linked role/provider/org edit denials, unchanged identity edit and unlinked role edit, explicit/unassigned association preservation, single verified facility inference and retirement exclusion. Exact linked rollback compiled both existing definitions, preserved function ACL and trigger, and verified missing actor and admin/no-target behavior. No live staff or patient rows changed. This does not implement retirement; scoped access retirement still needs its own continuity contract.
+
+Installed: scoped existing staff RPC/sync definitions atomically applied and catalog verified; real identities untouched. Missing role denial, linked identity continuity and sole verified facility rule now live. No permanent migration added.
