@@ -315,6 +315,64 @@ ALTER TABLE public.support_tickets
     );
 -- END CONSOLE_SUPPORT_TICKET_CONSTRAINTS
 
+-- BEGIN SUPPORT_TICKET_OWNER_AUTHORITY
+-- Owner controls submitted content; lifecycle and assignment belong to support.
+-- Preserve existing owner create/read/edit and requester-selected priority.
+CREATE OR REPLACE FUNCTION public.guard_support_ticket_owner_authority()
+RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER
+SET search_path TO public, pg_temp
+AS $support_guard$
+DECLARE
+    v_role text := COALESCE(NULLIF(current_setting('request.jwt.claims', true), ''), '{}')::jsonb->>'role';
+    v_actor uuid := auth.uid();
+BEGIN
+    IF v_role = 'service_role'
+       OR (v_role IS NULL AND current_user IN ('postgres', 'supabase_admin', 'service_role'))
+       OR public.p_is_admin() THEN
+        IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+        RETURN NEW;
+    END IF;
+
+    IF v_actor IS NULL THEN
+        RAISE EXCEPTION 'SUPPORT_TICKET_ACCESS_DENIED' USING ERRCODE = '42501';
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'SUPPORT_TICKET_DELETE_DENIED' USING ERRCODE = '42501';
+    END IF;
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.user_id IS DISTINCT FROM v_actor
+           OR NEW.status IS DISTINCT FROM 'open'
+           OR NEW.assigned_to IS NOT NULL
+           OR (NEW.organization_id IS NOT NULL AND NOT EXISTS (
+               SELECT 1 FROM public.profiles p
+               WHERE p.id = v_actor AND p.organization_id = NEW.organization_id
+           )) THEN
+            RAISE EXCEPTION 'SUPPORT_TICKET_INITIAL_AUTHORITY_DENIED' USING ERRCODE = '42501';
+        END IF;
+        NEW.created_at := now();
+        NEW.updated_at := NEW.created_at;
+        RETURN NEW;
+    END IF;
+    IF OLD.user_id IS DISTINCT FROM v_actor
+       OR NEW.id IS DISTINCT FROM OLD.id
+       OR NEW.user_id IS DISTINCT FROM OLD.user_id
+       OR NEW.organization_id IS DISTINCT FROM OLD.organization_id
+       OR NEW.created_at IS DISTINCT FROM OLD.created_at
+       OR NEW.status IS DISTINCT FROM OLD.status
+       OR NEW.assigned_to IS DISTINCT FROM OLD.assigned_to THEN
+        RAISE EXCEPTION 'SUPPORT_TICKET_LIFECYCLE_AUTHORITY_DENIED' USING ERRCODE = '42501';
+    END IF;
+    RETURN NEW;
+END;
+$support_guard$;
+REVOKE ALL ON FUNCTION public.guard_support_ticket_owner_authority() FROM PUBLIC, anon, authenticated;
+DROP TRIGGER IF EXISTS guard_support_ticket_owner_authority ON public.support_tickets;
+CREATE TRIGGER guard_support_ticket_owner_authority
+BEFORE INSERT OR UPDATE OR DELETE ON public.support_tickets
+FOR EACH ROW EXECUTE FUNCTION public.guard_support_ticket_owner_authority();
+-- END SUPPORT_TICKET_OWNER_AUTHORITY
+
 CREATE TABLE IF NOT EXISTS public.support_faqs (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     question TEXT NOT NULL,

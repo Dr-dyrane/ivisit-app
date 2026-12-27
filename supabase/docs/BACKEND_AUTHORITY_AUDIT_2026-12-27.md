@@ -20,3 +20,6 @@ Console v1.0.53 non-map exists independently. Map is separate provider experienc
 
 ## Installed narrow privacy remediation
 Exact rollback-tested DDL applied atomically to the linked project. Both anonymous RPC calls were denied via the live API and service synthetic empty read passed. No data rows were changed. The financial verification gate remains separate.
+
+## Support owner lifecycle authority candidate
+Existing owner/admin row policy retained; direct status/assignment/owner/org changes and owner deletion are blocked by a row trigger, preserving owner create, text/category/priority edits and genuine admin/service actions. Synthetic rollback proof executed against exact linked catalog; both existing platform admin and service roles verified, no support or patient rows touched. Requester priority remains an intentional input, not verified clinical triage.
