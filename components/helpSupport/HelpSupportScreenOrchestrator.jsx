@@ -138,6 +138,7 @@ export default function HelpSupportScreenOrchestrator() {
         message={model.message}
         canSubmit={model.canSubmit}
         isSubmitting={model.isSubmitting}
+        submitError={model.submitError}
         onClose={model.onHideComposer}
         onDiscard={model.onDiscardComposer}
         onSubmit={model.onSubmitComposer}

@@ -4,6 +4,7 @@ import { database, StorageKeys } from "../database";
 import {
   normalizeSupportFaqList,
   normalizeSupportTicketList,
+  isConfirmedSupportTicket,
 } from "../services/helpSupportService";
 
 const STORAGE_KEY = StorageKeys.HELP_SUPPORT_CACHE;
@@ -25,7 +26,9 @@ const createInitialState = () => ({
 const normalizeSnapshot = (snapshot = {}) => ({
   ownerUserId: snapshot?.ownerUserId ? String(snapshot.ownerUserId) : null,
   faqs: normalizeSupportFaqList(snapshot?.faqs),
-  tickets: normalizeSupportTicketList(snapshot?.tickets),
+  tickets: normalizeSupportTicketList(snapshot?.tickets).filter(
+    (ticket) => isConfirmedSupportTicket(ticket, snapshot?.ownerUserId),
+  ),
   lastSyncAt: snapshot?.lastSyncAt ? String(snapshot.lastSyncAt) : null,
   lastMutationAt: snapshot?.lastMutationAt
     ? String(snapshot.lastMutationAt)
@@ -56,19 +59,24 @@ export const useHelpSupportStore = create(
 
     hydrateFromServer: (payload = {}, ownerUserId = null) => {
       set((state) => {
-        state.ownerUserId = ownerUserId ? String(ownerUserId) : state.ownerUserId;
+        // FAQ refresh is public and must never re-label another user's cached tickets.
+        if (Array.isArray(payload?.tickets)) {
+          state.ownerUserId = ownerUserId ? String(ownerUserId) : null;
+        }
         if (Array.isArray(payload?.faqs)) {
           state.faqs = normalizeSupportFaqList(payload.faqs);
         }
         if (Array.isArray(payload?.tickets)) {
-          state.tickets = normalizeSupportTicketList(payload.tickets);
+          state.tickets = normalizeSupportTicketList(payload.tickets).filter(
+            (ticket) => isConfirmedSupportTicket(ticket, state.ownerUserId),
+          );
         }
         state.lastSyncAt = new Date().toISOString();
       });
     },
 
     upsertTicket: (ticket) => {
-      if (!ticket?.id) return;
+      if (!isConfirmedSupportTicket(ticket, get().ownerUserId)) return;
       set((state) => {
         const current = Array.isArray(state.tickets) ? state.tickets : [];
         const index = current.findIndex(
@@ -79,7 +87,9 @@ export const useHelpSupportStore = create(
         } else {
           current.unshift(ticket);
         }
-        state.tickets = normalizeSupportTicketList(current);
+        state.tickets = normalizeSupportTicketList(current).filter(
+          (entry) => isConfirmedSupportTicket(entry, state.ownerUserId),
+        );
         state.lastMutationAt = new Date().toISOString();
       });
     },

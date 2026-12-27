@@ -1,7 +1,7 @@
 import { useAtom, useAtomValue } from "jotai";
 import { useLocalSearchParams } from "expo-router";
 import * as Haptics from "expo-haptics";
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useHelpSupport } from "../../contexts/HelpSupportContext";
 import {
   helpSupportCanSubmitAtom,
@@ -9,6 +9,7 @@ import {
   helpSupportAskQueryAtom,
   helpSupportAskSubmittedQueryAtom,
   helpSupportComposeVisibleAtom,
+  helpSupportDraftOwnerAtom,
   helpSupportExpandedFaqIdsAtom,
   helpSupportExpandedTicketIdsAtom,
   helpSupportMessageAtom,
@@ -17,7 +18,7 @@ import {
 import { HELP_SUPPORT_SCREEN_COPY } from "../../components/helpSupport/helpSupport.content";
 import { createHelpSupportAnswerProposal } from "../../services/helpSupportAnswerProposalService";
 
-const OPEN_TICKET_STATES = new Set(["open", "pending"]);
+import { isOpenSupportTicketStatus, isResolvedSupportTicketStatus } from "../../services/helpSupportService";
 
 function normalizeRouteTicketId(value) {
   if (typeof value === "string" && value.length > 0) return value;
@@ -65,6 +66,9 @@ export function useHelpSupportScreenModel() {
     refresh,
     retry,
     isSubmitting,
+    submitError,
+    userId,
+    authLoading,
   } = useHelpSupport();
 
   const [composeVisible, setComposeVisible] = useAtom(
@@ -85,7 +89,19 @@ export function useHelpSupportScreenModel() {
   const [askFeedbackByProposal, setAskFeedbackByProposal] = useAtom(
     helpSupportAskFeedbackByProposalAtom,
   );
-  const canSubmit = useAtomValue(helpSupportCanSubmitAtom);
+  const hasContent = useAtomValue(helpSupportCanSubmitAtom);
+  const [draftOwnerId, setDraftOwnerId] = useAtom(helpSupportDraftOwnerAtom);
+  const canSubmit = Boolean(userId && draftOwnerId === userId && hasContent);
+  const latestOwnerRef = useRef(userId);
+  latestOwnerRef.current = userId;
+  const submitLockRef = useRef(false);
+  useEffect(() => {
+    if (authLoading || draftOwnerId === userId) return;
+    setSubject("");
+    setMessage("");
+    setComposeVisible(false);
+    setDraftOwnerId(userId);
+  }, [authLoading, draftOwnerId, setComposeVisible, setDraftOwnerId, setMessage, setSubject, userId]);
 
   const askProposal = useMemo(
     () =>
@@ -112,7 +128,7 @@ export function useHelpSupportScreenModel() {
   const openTickets = useMemo(
     () =>
       (Array.isArray(tickets) ? tickets : []).filter((ticket) =>
-        OPEN_TICKET_STATES.has(String(ticket?.status || "").toLowerCase()),
+        isOpenSupportTicketStatus(ticket?.status),
       ),
     [tickets],
   );
@@ -120,7 +136,7 @@ export function useHelpSupportScreenModel() {
     () =>
       (Array.isArray(tickets) ? tickets : []).filter(
         (ticket) =>
-          !OPEN_TICKET_STATES.has(String(ticket?.status || "").toLowerCase()),
+          isResolvedSupportTicketStatus(ticket?.status),
       ),
     [tickets],
   );
@@ -156,8 +172,8 @@ export function useHelpSupportScreenModel() {
       : `${openTickets.length} open requests`;
   const answeredCountLabel =
     resolvedTickets.length === 1
-      ? "1 answered request"
-      : `${resolvedTickets.length} answered requests`;
+      ? "1 resolved request"
+      : `${resolvedTickets.length} resolved requests`;
   const faqCountLabel =
     faqs.length === 1 ? "1 quick answer" : `${faqs.length} quick answers`;
 
@@ -166,7 +182,9 @@ export function useHelpSupportScreenModel() {
     : HELP_SUPPORT_SCREEN_COPY.island.latestFallback;
   const latestStatusLabel = latestTicket?.adminResponse
     ? HELP_SUPPORT_SCREEN_COPY.rows.response
-    : HELP_SUPPORT_SCREEN_COPY.rows.awaitingReply;
+    : isResolvedSupportTicketStatus(latestTicket?.status)
+      ? (latestTicket.status === "closed" ? "Closed" : "Resolved")
+      : HELP_SUPPORT_SCREEN_COPY.rows.awaitingReply;
 
   const openComposer = useCallback(() => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -221,23 +239,29 @@ export function useHelpSupportScreenModel() {
   }, [setComposeVisible, setMessage, setSubject]);
 
   const submitComposer = useCallback(async () => {
-    if (!canSubmit || isSubmitting) return;
+    if (!canSubmit || isSubmitting || submitLockRef.current) return;
 
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-    const createdTicket = await submitTicket({
-      subject: subject.trim(),
-      message: message.trim(),
-    });
-    if (createdTicket?.id) {
+    submitLockRef.current = true;
+    try {
+      const createdTicket = await submitTicket({
+        subject: subject.trim(),
+        message: message.trim(),
+      });
+      if (!createdTicket?.id || latestOwnerRef.current !== userId) return;
       setExpandedTicketIds((current) =>
         current.includes(createdTicket.id)
           ? current
           : [createdTicket.id, ...current],
       );
+      setSubject("");
+      setMessage("");
+      setComposeVisible(false);
+    } catch (_error) {
+      // The mutation surfaces the error. Keep the user's input and never auto-resend.
+    } finally {
+      submitLockRef.current = false;
     }
-    setSubject("");
-    setMessage("");
-    setComposeVisible(false);
   }, [
     canSubmit,
     isSubmitting,
@@ -248,6 +272,7 @@ export function useHelpSupportScreenModel() {
     setSubject,
     subject,
     submitTicket,
+    userId,
   ]);
 
   const toggleFaq = useCallback(
@@ -281,9 +306,10 @@ export function useHelpSupportScreenModel() {
     loading,
     isRefreshing,
     error,
-    composeVisible,
-    subject,
-    message,
+    composeVisible: Boolean(userId && draftOwnerId === userId && composeVisible),
+    subject: draftOwnerId === userId ? subject : "",
+    message: draftOwnerId === userId ? message : "",
+    submitError: draftOwnerId === userId ? submitError : null,
     canSubmit,
     isSubmitting,
     askQuery,

@@ -1,5 +1,4 @@
 import { supabase } from "./supabase";
-import { database, StorageKeys } from "../database";
 import { MOCK_FAQS } from "../constants/faqs";
 
 const FAQ_TABLE = "support_faqs";
@@ -8,11 +7,27 @@ const TICKET_TABLE = "support_tickets";
 const buildFallbackFaqId = (faq, index) =>
   faq?.id != null && faq.id !== "" ? String(faq.id) : `faq_${index + 1}`;
 
-const buildFallbackTicketId = () =>
-  `support_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+// The canonical support_tickets primary key is a server-generated UUID.
+const TICKET_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export const isConfirmedSupportTicket = (ticket, userId) =>
+  Boolean(
+    userId &&
+      TICKET_UUID.test(String(ticket?.id || "")) &&
+      String(ticket?.userId ?? ticket?.user_id ?? "") === String(userId),
+  );
+
+export const isOpenSupportTicketStatus = (status) =>
+  ["open", "pending", "in_progress"].includes(String(status || "").toLowerCase());
+
+export const isResolvedSupportTicketStatus = (status) =>
+  ["resolved", "closed"].includes(String(status || "").toLowerCase());
+
+export const SUPPORT_DELIVERY_UNCONFIRMED =
+  "Delivery not confirmed. Check your requests before trying again.";
 
 // PULLBACK NOTE: Help Support Layer 1 service.
-// Owns: canonical server/local normalization, fallback persistence, and realtime wiring.
+// Owns: canonical server normalization, confirmed receipts, and realtime wiring.
 // Does NOT own: query cache, persisted cross-surface runtime state, or UI lifecycle.
 
 export const normalizeSupportFaq = (faq = {}, index = 0) => ({
@@ -37,7 +52,7 @@ export const normalizeSupportTicket = (ticket = {}) => ({
   id:
     ticket?.id != null && ticket.id !== ""
       ? String(ticket.id)
-      : buildFallbackTicketId(),
+      : null,
   userId:
     ticket?.userId != null && ticket.userId !== ""
       ? String(ticket.userId)
@@ -95,43 +110,20 @@ const mapTicketToDb = (ticket = {}) => ({
   status: ticket.status,
 });
 
-const resolveUserId = async (options = {}) => {
-  if (options?.userId) return String(options.userId);
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  return user?.id ? String(user.id) : null;
-};
-
 const requireUserId = async (options = {}) => {
-  const userId = await resolveUserId(options);
+  const { data, error } = await supabase.auth.getUser();
+  const userId = data?.user?.id ? String(data.user.id) : null;
+  if (error) {
+    throw new Error("Could not verify your account. Check your connection and try again.");
+  }
   if (!userId) {
-    throw new Error("AUTH_REQUIRED|User not logged in");
+    throw new Error("Sign in again to access your support requests.");
+  }
+  if (options?.userId && String(options.userId) !== userId) {
+    throw new Error("Your account changed. Reopen Support to continue.");
   }
   return userId;
 };
-
-async function readLocalTickets(userId = null) {
-  const localTickets = await database.read(StorageKeys.SUPPORT_TICKETS, []);
-  const normalized = normalizeSupportTicketList(localTickets);
-  if (!userId) return normalized;
-  return normalized.filter(
-    (ticket) => !ticket.userId || String(ticket.userId) === String(userId),
-  );
-}
-
-async function persistLocalTicket(ticket) {
-  const normalized = normalizeSupportTicket(ticket);
-  const existing = await database.read(StorageKeys.SUPPORT_TICKETS, []);
-  const next = normalizeSupportTicketList([
-    normalized,
-    ...(Array.isArray(existing) ? existing : []).filter(
-      (entry) => String(entry?.id) !== String(normalized.id),
-    ),
-  ]);
-  await database.write(StorageKeys.SUPPORT_TICKETS, next);
-  return normalized;
-}
 
 export const helpSupportService = {
   async listFAQs() {
@@ -153,24 +145,21 @@ export const helpSupportService = {
   },
 
   async listMyTickets(options = {}) {
-    const userId = await resolveUserId(options);
-    if (!userId) return [];
-
-    try {
-      const { data, error } = await supabase
-        .from(TICKET_TABLE)
-        .select("*")
-        .eq("user_id", userId)
-        .order("updated_at", { ascending: false });
-
-      if (error) throw error;
-      return normalizeSupportTicketList((data || []).map(mapTicketFromDb));
-    } catch (_error) {
-      return readLocalTickets(userId);
-    }
+    const userId = await requireUserId(options);
+    const { data, error } = await supabase
+      .from(TICKET_TABLE)
+      .select("*")
+      .eq("user_id", userId)
+      .order("updated_at", { ascending: false });
+    if (error) throw error;
+    if (!Array.isArray(data)) throw new Error("Could not confirm your support requests.");
+    return normalizeSupportTicketList(
+      data.filter((row) => isConfirmedSupportTicket(row, userId)).map(mapTicketFromDb),
+    );
   },
 
   async createTicket({ subject, message, userId }) {
+    if (!userId) throw new Error("Sign in to send a support request.");
     const resolvedUserId = await requireUserId({ userId });
     const payload = normalizeSupportTicket({
       userId: resolvedUserId,
@@ -189,10 +178,13 @@ export const helpSupportService = {
         .select("*")
         .single();
 
-      if (error) throw error;
+      if (error || !isConfirmedSupportTicket(data, resolvedUserId)) {
+        throw new Error(SUPPORT_DELIVERY_UNCONFIRMED);
+      }
       return mapTicketFromDb(data);
     } catch (_error) {
-      return persistLocalTicket(payload);
+      // A response can be lost after commit: never fabricate a receipt or retry automatically.
+      throw new Error(SUPPORT_DELIVERY_UNCONFIRMED);
     }
   },
 

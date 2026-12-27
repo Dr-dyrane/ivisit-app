@@ -29,7 +29,7 @@ export const HELP_SUPPORT_SCREEN_COPY = {
     title: "Support desk",
     body: "Open a request or check quick answers before you wait.",
     openLabel: "Open",
-    answeredLabel: "Answered",
+    answeredLabel: "Resolved",
     faqLabel: "Answers",
     primaryAction: "New request",
   },

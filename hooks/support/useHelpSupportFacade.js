@@ -1,5 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo } from "react";
+import { isConfirmedSupportTicket } from "../../services/helpSupportService";
 import { useAuth } from "../../contexts/AuthContext";
 import {
   selectHelpSupportFaqs,
@@ -151,10 +152,9 @@ export function useHelpSupportFacade() {
   );
 
   const safeTickets = useMemo(() => {
-    if (!userId) return [];
-    if (ownerUserId && ownerUserId !== userId) return [];
-    return tickets;
-  }, [ownerUserId, tickets, userId]);
+    if (authLoading || !userId || ownerUserId !== userId) return [];
+    return tickets.filter((ticket) => isConfirmedSupportTicket(ticket, userId));
+  }, [authLoading, ownerUserId, tickets, userId]);
 
   const loading =
     !hydrated ||
@@ -175,6 +175,9 @@ export function useHelpSupportFacade() {
     refresh,
     refetch: refresh,
     isSubmitting: mutations.isMutating,
+    submitError: mutations.error?.message || null,
+    userId: authLoading ? null : userId,
+    authLoading,
     isReady,
     retry: lifecycle.retry,
   };

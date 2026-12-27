@@ -9,6 +9,7 @@ function ComposerField({
   onChangeText,
   placeholder,
   multiline = false,
+  editable = true,
   isDarkMode,
 }) {
   const text = isDarkMode ? "#FFFFFF" : "#0F172A";
@@ -45,6 +46,7 @@ function ComposerField({
         >
           <TextInput
             value={value}
+            editable={editable}
             onChangeText={onChangeText}
             placeholder={placeholder}
             placeholderTextColor={textMuted}
@@ -72,6 +74,7 @@ export default function HelpSupportComposerModal({
   message,
   canSubmit,
   isSubmitting,
+  submitError,
   onClose,
   onDiscard,
   onSubmit,
@@ -99,7 +102,17 @@ export default function HelpSupportComposerModal({
       modalPresentationMode={null}
     >
       <View style={{ gap: 18 }}>
+        {submitError ? (
+          <Text
+            accessibilityRole="alert"
+            accessibilityLiveRegion="polite"
+            style={{ color: isDarkMode ? "#FCA5A5" : "#B91C1C", fontSize: 14, lineHeight: 20 }}
+          >
+            {submitError}
+          </Text>
+        ) : null}
         <ComposerField
+          editable={!isSubmitting}
           label={copy.composerSubject}
           value={subject}
           onChangeText={onSubjectChange}
@@ -107,6 +120,7 @@ export default function HelpSupportComposerModal({
           isDarkMode={isDarkMode}
         />
         <ComposerField
+          editable={!isSubmitting}
           label={copy.composerMessage}
           value={message}
           onChangeText={onMessageChange}

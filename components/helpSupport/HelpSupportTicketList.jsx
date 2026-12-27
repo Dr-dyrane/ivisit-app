@@ -1,12 +1,13 @@
 import React from "react";
 import { Ionicons } from "@expo/vector-icons";
 import { Pressable, Text, View } from "react-native";
+import { isOpenSupportTicketStatus, isResolvedSupportTicketStatus } from "../../services/helpSupportService";
 import { COLORS } from "../../constants/colors";
 import { HELP_SUPPORT_SCREEN_COPY } from "./helpSupport.content";
 
 function TicketStatusPill({ status, theme }) {
   const normalized = String(status || "open").toLowerCase();
-  const isOpen = normalized === "open" || normalized === "pending";
+  const isOpen = isOpenSupportTicketStatus(normalized);
   return (
     <View
       style={{
@@ -25,7 +26,7 @@ function TicketStatusPill({ status, theme }) {
           letterSpacing: 0.2,
         }}
       >
-        {normalized.charAt(0).toUpperCase() + normalized.slice(1)}
+        {normalized === "in_progress" ? "In progress" : normalized.charAt(0).toUpperCase() + normalized.slice(1)}
       </Text>
     </View>
   );
@@ -133,7 +134,9 @@ function TicketRow({
           >
             {ticket?.adminResponse
               ? HELP_SUPPORT_SCREEN_COPY.rows.response
-              : HELP_SUPPORT_SCREEN_COPY.rows.awaitingReply}
+              : isResolvedSupportTicketStatus(ticket?.status)
+                ? (ticket.status === "closed" ? "Closed" : "Resolved")
+                : HELP_SUPPORT_SCREEN_COPY.rows.awaitingReply}
           </Text>
           <Text
             style={{
@@ -144,7 +147,9 @@ function TicketRow({
             }}
           >
             {ticket?.adminResponse ||
-              "We’ll reply here as soon as a support specialist picks this up."}
+              (isResolvedSupportTicketStatus(ticket?.status)
+                ? "This request is no longer open."
+                : "We’ll reply here as soon as a support specialist picks this up.")}
           </Text>
         </View>
       ) : null}

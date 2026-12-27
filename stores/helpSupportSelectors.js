@@ -1,3 +1,5 @@
+import { isOpenSupportTicketStatus, isResolvedSupportTicketStatus } from "../services/helpSupportService";
+
 export const selectHelpSupportFaqs = (state) =>
   Array.isArray(state?.faqs) ? state.faqs : [];
 
@@ -6,12 +8,12 @@ export const selectHelpSupportTickets = (state) =>
 
 export const selectOpenSupportTickets = (state) =>
   selectHelpSupportTickets(state).filter(
-    (ticket) => String(ticket?.status || "").toLowerCase() === "open",
+    (ticket) => isOpenSupportTicketStatus(ticket?.status),
   );
 
 export const selectResolvedSupportTickets = (state) =>
   selectHelpSupportTickets(state).filter((ticket) =>
-    ["resolved", "closed"].includes(String(ticket?.status || "").toLowerCase()),
+    isResolvedSupportTicketStatus(ticket?.status),
   );
 
 export const selectLatestSupportTicket = (state) =>

@@ -4,6 +4,7 @@ import { atom } from "jotai";
 // Owns: composer visibility, drafts, expand-collapse UI, and local Ask iVisit
 // query/feedback state. Ask feedback deliberately has no server receiver.
 
+export const helpSupportDraftOwnerAtom = atom(null);
 export const helpSupportComposeVisibleAtom = atom(false);
 export const helpSupportSubjectAtom = atom("");
 export const helpSupportMessageAtom = atom("");
