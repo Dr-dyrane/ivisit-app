@@ -8901,6 +8901,117 @@ BEGIN
         RAISE EXCEPTION 'Authentication required';
     END IF;
 
+    -- Post-registration evidence is explicit, never inferred from the founder's first facility.
+    -- Keep this in the existing evidence writer; never reopen operational verification on upload.
+    IF p_payload->>'action' = 'append_verification_evidence' THEN
+        DECLARE
+            v_target_org UUID;
+            v_target_facility UUID;
+            v_existing public.organization_verification_documents%ROWTYPE;
+            v_receipts JSONB := '[]'::JSONB;
+        BEGIN
+            IF NOT (p_payload ? 'organizationId' AND p_payload ? 'facilityId')
+               OR jsonb_typeof(p_payload->'organizationId') IS DISTINCT FROM 'string'
+               OR jsonb_typeof(p_payload->'facilityId') NOT IN ('string','null') THEN
+                RAISE EXCEPTION 'EVIDENCE_TARGET_REQUIRED';
+            END IF;
+            BEGIN
+                v_target_org := (p_payload->>'organizationId')::UUID;
+                v_target_facility := (p_payload->>'facilityId')::UUID;
+            EXCEPTION WHEN invalid_text_representation THEN
+                RAISE EXCEPTION 'EVIDENCE_TARGET_INVALID';
+            END;
+            IF v_target_org IS NULL THEN RAISE EXCEPTION 'EVIDENCE_TARGET_REQUIRED'; END IF;
+
+            -- Resolve actor and serialize role changes. Acquire the lifecycle lock before
+            -- organization/facility row locks, matching the existing hospital receiver.
+            PERFORM pg_advisory_xact_lock(hashtextextended(v_actor_id::TEXT, 0));
+            SELECT * INTO v_profile FROM public.profiles WHERE id=v_actor_id FOR UPDATE;
+            IF NOT FOUND OR v_profile.role IS DISTINCT FROM 'org_admin'
+               OR v_profile.organization_id IS DISTINCT FROM v_target_org
+               OR v_profile.onboarding_status IS DISTINCT FROM 'complete' THEN
+                RAISE EXCEPTION 'EVIDENCE_SCOPE_FORBIDDEN';
+            END IF;
+            IF v_target_facility IS NOT NULL THEN
+                PERFORM public._retirement_lock_hospitals(ARRAY[v_target_facility]);
+            END IF;
+            SELECT * INTO v_org FROM public.organizations WHERE id=v_target_org FOR UPDATE;
+            IF NOT FOUND OR v_org.is_active IS NOT TRUE
+               OR v_org.verification_status IS DISTINCT FROM 'verified' THEN
+                RAISE EXCEPTION 'EVIDENCE_VERIFIED_ORGANIZATION_REQUIRED';
+            END IF;
+            IF v_target_facility IS NOT NULL THEN
+                SELECT * INTO v_facility FROM public.hospitals WHERE id=v_target_facility FOR UPDATE;
+                IF NOT FOUND OR v_facility.organization_id IS DISTINCT FROM v_target_org
+                   OR v_facility.retired_at IS NOT NULL OR v_facility.verified IS NOT TRUE
+                   OR v_facility.verification_status IS DISTINCT FROM 'verified' THEN
+                    RAISE EXCEPTION 'EVIDENCE_FACILITY_UNAVAILABLE';
+                END IF;
+            END IF;
+            IF jsonb_typeof(v_documents) IS DISTINCT FROM 'array' THEN
+                RAISE EXCEPTION 'DOCUMENTS_INVALID';
+            END IF;
+            IF jsonb_array_length(v_documents) NOT BETWEEN 1 AND 3 THEN
+                RAISE EXCEPTION 'DOCUMENTS_INVALID';
+            END IF;
+            FOR v_document IN SELECT value FROM jsonb_array_elements(v_documents) LOOP
+                v_document_path := BTRIM(COALESCE(v_document->>'storagePath', ''));
+                v_document_type := LOWER(BTRIM(COALESCE(v_document->>'documentType', 'other')));
+                v_original_name := BTRIM(COALESCE(v_document->>'originalName', ''));
+                IF v_document_type NOT IN ('registration','license','identity','other')
+                   OR LENGTH(v_original_name) NOT BETWEEN 1 AND 180
+                   OR v_document_path NOT LIKE 'onboarding/' || v_actor_id::TEXT || '/%'
+                   OR POSITION('..' IN v_document_path) > 0
+                   OR LOWER(storage.extension(v_document_path)) NOT IN ('pdf','jpg','jpeg','png') THEN
+                    RAISE EXCEPTION 'DOCUMENT_METADATA_INVALID';
+                END IF;
+                -- Never trust payload MIME/size. Lock the stored object during attachment.
+                SELECT LOWER(o.metadata->>'mimetype'), o.metadata->>'size'
+                  INTO v_mime_type, v_size_text FROM storage.objects o
+                 WHERE o.bucket_id='documents' AND o.name=v_document_path FOR SHARE;
+                IF NOT FOUND OR v_mime_type IS NULL OR v_size_text IS NULL
+                   OR v_size_text !~ '^[0-9]{1,8}$' THEN
+                    RAISE EXCEPTION 'DOCUMENT_FILE_INVALID';
+                END IF;
+                v_size_bytes := v_size_text::BIGINT;
+                IF v_size_bytes NOT BETWEEN 1 AND 10485760
+                   OR v_mime_type IS DISTINCT FROM (CASE LOWER(storage.extension(v_document_path))
+                       WHEN 'pdf' THEN 'application/pdf' WHEN 'jpg' THEN 'image/jpeg'
+                       WHEN 'jpeg' THEN 'image/jpeg' WHEN 'png' THEN 'image/png' END) THEN
+                    RAISE EXCEPTION 'DOCUMENT_FILE_INVALID';
+                END IF;
+                INSERT INTO public.organization_verification_documents(
+                    organization_id, facility_id, facility_claim_id, uploaded_by,
+                    document_type, storage_path, original_name, mime_type, size_bytes)
+                VALUES(v_target_org,v_target_facility,NULL,v_actor_id,v_document_type,
+                       v_document_path,v_original_name,v_mime_type,v_size_bytes)
+                ON CONFLICT(storage_path) DO NOTHING;
+                GET DIAGNOSTICS v_inserted_count = ROW_COUNT;
+                v_new_evidence_count := v_new_evidence_count + v_inserted_count;
+                SELECT * INTO v_existing FROM public.organization_verification_documents
+                    WHERE storage_path=v_document_path;
+                IF NOT FOUND OR v_existing.organization_id IS DISTINCT FROM v_target_org
+                   OR v_existing.facility_id IS DISTINCT FROM v_target_facility
+                   OR v_existing.facility_claim_id IS NOT NULL
+                   OR v_existing.uploaded_by IS DISTINCT FROM v_actor_id
+                   OR v_existing.document_type IS DISTINCT FROM v_document_type
+                   OR v_existing.original_name IS DISTINCT FROM v_original_name
+                   OR v_existing.mime_type IS DISTINCT FROM v_mime_type
+                   OR v_existing.size_bytes IS DISTINCT FROM v_size_bytes THEN
+                    RAISE EXCEPTION 'DOCUMENT_ALREADY_ASSIGNED';
+                END IF;
+                IF NOT v_receipts @> jsonb_build_array(jsonb_build_object('documentId',v_existing.id)) THEN
+                    v_receipts := v_receipts || jsonb_build_array(jsonb_build_object(
+                       'documentId',v_existing.id,'storagePath',v_existing.storage_path,
+                       'reviewStatus',v_existing.review_status));
+                END IF;
+            END LOOP;
+            RETURN jsonb_build_object('outcome','evidence_submitted',
+                'organizationId',v_target_org,'facilityId',v_target_facility,
+                'insertedCount',v_new_evidence_count,'documents',v_receipts);
+        END;
+    END IF;
+
     IF v_existing_facility_text IS NOT NULL THEN
         IF v_existing_facility_text !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' THEN
             RAISE EXCEPTION 'FACILITY_SELECTION_INVALID';
