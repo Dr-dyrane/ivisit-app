@@ -35,7 +35,7 @@ function sqlFunction(sql, name) {
     `CREATE\\s+OR\\s+REPLACE\\s+FUNCTION\\s+public\\.${escapedName}\\s*\\([\\s\\S]*?\\$\\$([\\s\\S]*?)\\$\\$\\s+LANGUAGE`,
     'i'
   );
-  return sql.match(pattern)?.[1] || '';
+  return (sql.match(pattern)?.[1] || '').replace(/\r\n/g, '\n');
 }
 
 function includesAll(source, fragments) {
