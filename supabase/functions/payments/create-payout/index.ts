@@ -4,6 +4,7 @@ import { isOptionsRequest } from "../../_shared/http/request.ts";
 import { createStripeClient } from "../../_shared/payments/stripe.ts";
 import { requireAuthenticatedUser } from "../../_shared/supabase/auth.ts";
 import { createServiceClient } from "../../_shared/supabase/clients.ts";
+import { requireLivePayoutReadiness } from "./readiness.mjs";
 
 serve(async (req) => {
   if (isOptionsRequest(req)) {
@@ -23,12 +24,38 @@ serve(async (req) => {
       throw new Error("Unauthorized: Only organization admins can request payouts");
     }
 
-    const { amount, currency = "usd", organization_id, request_id } = await req.json();
+    const { amount, currency = "usd", organization_id, request_id, action, expected_actor_id } = await req.json();
 
+    if (expected_actor_id !== undefined && expected_actor_id !== user.id) throw new Error("Payout session changed");
     if (profile.role === "org_admin") {
       if (!organization_id || profile.organization_id !== organization_id) {
         throw new Error("Unauthorized: You can only request payouts for your own organization");
       }
+    }
+
+    if (action !== undefined && action !== "readiness") throw new Error("Invalid payout action");
+    if (action === "readiness" && profile.role !== "org_admin") throw new Error("Unauthorized payout readiness");
+    const supabaseAdmin = createServiceClient();
+    const stripe = createStripeClient();
+    let verifiedAccount: string | null = null;
+    if (organization_id) {
+      if (typeof organization_id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(organization_id)) {
+        throw new Error("Invalid payout organization");
+      }
+      const { data: organization, error: organizationError } = await supabaseAdmin
+        .from("organizations").select("id, stripe_account_id").eq("id", organization_id).single();
+      if (organizationError || organization?.id !== organization_id) throw new Error("Payout account unavailable");
+      try {
+        verifiedAccount = await requireLivePayoutReadiness(stripe, organization.stripe_account_id);
+      } catch {
+        throw new Error("Payout provider is not ready");
+      }
+    }
+    if (action === "readiness") {
+      // Read-only and explicitly scoped. Platform standalone payouts are not exposed here.
+      if (profile.role !== "org_admin" || !verifiedAccount) throw new Error("Unauthorized payout readiness");
+      return jsonResponse({ success: true, ready: true, mode: "live", organizationId: organization_id,
+        actorId: user.id, checkedAt: new Date().toISOString() }, { status: 200 });
     }
 
     const numericAmount = Number(amount);
@@ -42,8 +69,6 @@ serve(async (req) => {
       throw new Error("Unsupported payout currency");
     }
 
-    const supabaseAdmin = createServiceClient();
-    const stripe = createStripeClient();
     let stripeAccountId: string | null = null;
     // Existing platform-admin standalone payout is intentionally not broadened here.
     // Organization payouts must establish durable wallet authority before Stripe.
@@ -80,6 +105,8 @@ serve(async (req) => {
       // Once reserved, any ambiguous provider/transport failure remains pending. Never release
       // funds on an API timeout or invent a newer request ID to bypass provider idempotency.
       try {
+        // The reservation may have observed an account reassignment. Never send to an unchecked destination.
+        if (stripeAccountId !== verifiedAccount) throw new Error("Payout destination changed");
         const payout = await stripe.payouts.create({
           amount: amountInCents,
           currency: currency.toLowerCase(),
