@@ -1,0 +1,66 @@
+/** Candidate webhook + exact disposable SQL settlement with supplied sandbox payout.paid fixture. No network or production credentials. */
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const { PGlite } = require(process.env.IVISIT_PGLITE_PACKAGE || '@electric-sql/pglite');
+const provider=JSON.parse(fs.readFileSync(process.argv[2],'utf8').replace(/^\uFEFF/,''));
+const finance = fs.readFileSync('supabase/migrations/20260219000400_finance.sql', 'utf8');
+const get = (name) => {
+  const start=finance.indexOf('CREATE OR REPLACE FUNCTION public.'+name+'(');
+  const end=finance.indexOf('SET search_path = public, pg_temp;',start)+'SET search_path = public, pg_temp;'.length;
+  assert(start>=0 && end>start);
+  return finance.slice(start,end);
+};
+(async()=>{
+ const db = new PGlite();
+ await db.exec(`
+ CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role;
+ CREATE SCHEMA auth; CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql AS $$ SELECT nullif(current_setting('fixture.actor', true),'')::uuid $$;
+ CREATE TABLE organizations(id uuid PRIMARY KEY, stripe_account_id text);
+ CREATE TABLE profiles(id uuid PRIMARY KEY, role text, organization_id uuid);
+ CREATE TABLE organization_wallets(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), organization_id uuid UNIQUE, balance numeric, currency text, updated_at timestamptz DEFAULT now());
+ CREATE TABLE ivisit_main_wallet(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), balance numeric, last_updated timestamptz DEFAULT now());
+ CREATE TABLE wallet_ledger(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), wallet_id uuid NOT NULL, amount numeric NOT NULL, transaction_type text NOT NULL, description text, reference_id uuid, external_reference text, idempotency_key text, metadata jsonb DEFAULT '{}', created_at timestamptz DEFAULT now());
+ CREATE UNIQUE INDEX idx_wallet_ledger_idempotency_key ON wallet_ledger(idempotency_key) WHERE idempotency_key IS NOT NULL;
+ `);
+ for (const n of ['reserve_organization_payout','apply_organization_payout_state','get_organization_payout_receipt','apply_stripe_payout_paid']) await db.exec(get(n));
+ const grants=finance.split('REVOKE ALL ON FUNCTION public.reserve_organization_payout')[1].split('-- Exact payout read')[0];
+ await db.exec('REVOKE ALL ON FUNCTION public.reserve_organization_payout'+grants);
+ await db.exec("REVOKE ALL ON FUNCTION public.get_organization_payout_receipt(UUID, UUID) FROM PUBLIC, anon; GRANT EXECUTE ON FUNCTION public.get_organization_payout_receipt(UUID, UUID) TO authenticated");
+
+ const [org,other,actor,outsider,patient]=Array.from({length:5},randomUUID);
+ await db.query("INSERT INTO organizations VALUES ($1,$3),($2,'acct_other')",[org,other,provider.account]);
+ await db.query("INSERT INTO organization_wallets(organization_id,balance,currency) VALUES ($1,100,'USD'),($2,100,'USD')",[org,other]);
+ await db.query("INSERT INTO profiles VALUES ($1,'org_admin',$4),($2,'org_admin',$5),($3,'patient',NULL)",[actor,outsider,patient,org,other]);
+ const setActor=async(a)=>db.query("SELECT set_config('fixture.actor',$1,false)",[a]);
+ const read=async(id,o=org)=>(await db.query('SELECT get_organization_payout_receipt($1,$2) AS r',[o,id])).rows[0].r;
+ const role=async(r)=>db.query("SELECT set_config('request.jwt.claims',$1,false)",[JSON.stringify({role:r})]);
+ const reserve=async(id,amt=70,a=actor,o=org,c='USD')=>(await db.query('SELECT reserve_organization_payout($1,$2,$3,$4,$5) AS r',[a,o,id,amt,c])).rows[0].r;
+ const state=async(id,payout,amt=70,s='pending',account=provider.account,c='usd')=>(await db.query('SELECT apply_organization_payout_state($1,$2,$3,$4,$5,$6) AS r',[id,payout,account,amt,c,s])).rows[0].r;
+ const paid=async(id,payout,amt=70,account=provider.account)=>(await db.query('SELECT apply_stripe_payout_paid($1,$2,$3,$4) AS r',[payout,account,amt,JSON.stringify({currency:'usd',metadata:{ivisit_payout_request_id:id}})])).rows[0].r;
+ const balance=async()=>Number((await db.query('SELECT balance FROM organization_wallets WHERE organization_id=$1',[org])).rows[0].balance);
+ const crypto=require('node:crypto'),vm=require('node:vm'),ts=require(process.env.IVISIT_TYPESCRIPT_PACKAGE || 'typescript');
+ await db.exec(finance.slice(finance.indexOf('CREATE TABLE IF NOT EXISTS public.stripe_webhook_event_receipts'),finance.indexOf('CREATE OR REPLACE FUNCTION public.reserve_organization_payout')));
+ await role('service_role');await setActor(actor);
+ const fx={claim_stripe_webhook_event:['p_stripe_event_id','p_event_type','p_stripe_account_id'],complete_stripe_webhook_event:['p_stripe_event_id','p_claim_token'],fail_stripe_webhook_event:['p_stripe_event_id','p_claim_token','p_last_error'],apply_stripe_payout_paid:['p_payout_id','p_stripe_account_id','p_amount','p_provider_response'],apply_organization_payout_state:['p_request_id','p_payout_id','p_stripe_account_id','p_amount','p_currency','p_state']};
+ const client={rpc:async(n,args)=>{try{assert(fx[n]);const values=fx[n].map(k=>args[k]===undefined?null:typeof args[k]==='object'&&args[k]!==null?JSON.stringify(args[k]):args[k]);return {data:(await db.query('SELECT public.'+n+'('+values.map((_,i)=>'$'+(i+1)).join(',')+') AS r',values)).rows[0].r,error:null}}catch(e){return {data:null,error:e.message}}}};
+ let handler;const secret=crypto.randomUUID();
+ const sign=raw=>'t=1,v1='+crypto.createHmac('sha256',secret).update('1.'+raw).digest('hex');
+ const verify=async(raw,sig)=>{if(sig!==sign(raw))throw Error('bad signature');return JSON.parse(raw)};
+ const source=fs.readFileSync('supabase/functions/webhooks/stripe-webhook/index.ts','utf8').replace(/^import .*?;\r?\n/gm,'');
+ const code=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+ vm.runInNewContext(code,{serve:fn=>handler=fn,Response,Request,console:{log(){},error(){}},isOptionsRequest:r=>r.method==='OPTIONS',optionsResponse:()=>new Response(null),jsonResponse:(body,opts)=>new Response(JSON.stringify(body),opts),createServiceClient:()=>client,constructStripeWebhookEvent:verify,createStripeClient:()=>{throw Error('unexpected provider request')},reconcileCardBed:()=>{throw Error('unexpected bed reconcile')}});
+ const call=async(e,signed=true)=>{const raw=JSON.stringify(e);return handler(new Request('http://localhost/webhook',{method:'POST',headers:{'stripe-signature':signed?sign(raw):'bad'},body:raw}))};
+ assert.equal(provider.type,'payout.paid');assert.equal(provider.livemode,false);
+ const id=provider.data.object.metadata.ivisit_payout_request_id, amount=provider.data.object.amount/100;await reserve(id,amount);assert.equal(await balance(),100-amount);
+ assert.equal((await call(provider,false)).status,400);
+ let res=await call(provider);assert.equal(res.status,200,await res.text());assert.equal((await read(id)).status,'paid');assert.equal(await balance(),100-amount);
+ res=await call(provider);assert.equal(res.status,200);assert.equal((await res.json()).duplicate,true);assert.equal(await balance(),100-amount);
+ const event=(type,id,payout,amt,ev)=>({...provider,id:ev,type,data:{object:{...provider.data.object,id:payout,amount:amt*100,metadata:{ivisit_payout_request_id:id},status:type.split('.')[1]}}});
+ const failed=event('payout.failed',id,provider.data.object.id,amount,'evt_fixture_failed');res=await call(failed);assert.equal(res.status,200,await res.text());assert.equal((await read(id)).status,'failed');assert.equal(await balance(),100);
+ res=await call(failed);assert.equal(res.status,200);assert.equal(await balance(),100);
+ const cancelId=randomUUID();await reserve(cancelId,7);const canceled=event('payout.canceled',cancelId,'po_fixture_cancel',7,'evt_fixture_cancel');res=await call(canceled);assert.equal(res.status,200,await res.text());assert.equal((await read(cancelId)).status,'canceled');assert.equal(await balance(),100);
+ const mismatchId=randomUUID();await reserve(mismatchId,8);const mismatch=event('payout.failed',mismatchId,'po_fixture_bad',9,'evt_fixture_bad');res=await call(mismatch);assert.equal(res.status,500,await res.text());assert.equal(await balance(),92);
+ assert.equal((await db.query("SELECT status FROM stripe_webhook_event_receipts WHERE stripe_event_id='evt_fixture_bad'")).rows[0].status,'failed');
+ console.log(JSON.stringify({actualProviderPaidEvent:true,isolatedSignatureReplay:true,exactCandidateHandler:true,exactSQLReceiptsAndSettlement:true,duplicate:true,failedReversal:true,canceledRelease:true,mismatchRejected:true,invalidSignatureRejected:true,productionWrites:false}));await db.close();
+})().catch(e=>{console.error(e);process.exitCode=1});
