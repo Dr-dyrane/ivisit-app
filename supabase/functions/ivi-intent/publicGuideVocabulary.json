@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "signals": {
+    "find": ["find", "where", "locate", "navigate", "open", "show", "access", "reach"],
+    "learn": ["how", "help", "guide", "explain", "understand", "learn"],
+    "create": ["add", "register", "create", "new", "claim", "start", "submit"],
+    "change": ["change", "edit", "update", "adjust", "modify", "correct", "manage"],
+    "review": ["review", "read", "check", "inspect", "view", "verify", "verification"],
+    "negative": ["not", "never", "dont", "cannot", "cant", "without", "instead", "cancel", "delete", "remove", "refund", "revoke", "retire", "reject"],
+    "facility": ["hospital", "hospitals", "facility", "facilities", "clinic", "clinics", "organization", "organisation"],
+    "beds": ["bed", "beds", "capacity", "inventory", "reservation", "reservations", "availability", "discharge"],
+    "pricing": ["price", "prices", "pricing", "rate", "rates", "cost", "charges"],
+    "fleet": ["fleet", "vehicle", "vehicles", "ambulance", "ambulances", "crew", "staffing", "driver", "drivers"],
+    "schedule": ["schedule", "schedules", "scheduling", "roster", "shift", "shifts", "slots"],
+    "approval": ["approve", "approval", "approvals", "evidence", "documents", "credential", "credentials"],
+    "visit": ["visit", "visits", "appointment", "appointments", "booking"],
+    "support": ["support", "ticket", "tickets", "helpdesk", "problem", "issue"],
+    "payments": ["payment", "payments", "wallet", "payout", "payouts", "transaction", "transactions", "settlement", "balance"],
+    "settings": ["settings", "preferences", "profile", "account", "security", "authentication"],
+    "requests": ["request", "requests", "emergency", "emergencies", "queue"],
+    "dispatch": ["dispatch", "dispatching", "assign", "assignment", "responder", "responders", "offer", "offers", "unit", "units"],
+    "tracking": ["map", "tracking", "track", "location", "route", "telemetry", "eta"]
+  }
+}

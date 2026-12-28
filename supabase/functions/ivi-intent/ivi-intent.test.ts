@@ -69,3 +69,38 @@ test("synthetic machine credential expires and never confers user access",async(
  assert.equal(await authenticatePreview(req(token),hash,new Date(now-1).toISOString(),now),null);
  assert.equal(await authenticatePreview(req(token),hash,new Date(now+86400000).toISOString(),now),null);
 });
+
+test('real-session guide only accepts enumerated public signals, never free text or records',async()=>{
+ const {parseLiveGuideInput,guideResultOnly,GUIDE_ROLES}=await import('./liveGuideContract.ts');
+ const body={version:1,signals:['find','change','fleet'],activeTopic:'none'};
+ assert.deepEqual(parseLiveGuideInput(body),{question:'Public workspace intent signals: find, change, fleet',context:'guide',activeGroup:'auto',activeTopic:'none'});
+ for(const invalid of [{...body,question:'private name'},{...body,signals:['find','private name']},{...body,signals:['find','negative','fleet']},{...body,signals:['find']},{...body,signals:['fleet','fleet']},{...body,activeTopic:'private-id'},{...body,version:2}])assert.equal(parseLiveGuideInput(invalid),null);
+ assert.equal(guideResultOnly(result),null);assert.equal(guideResultOnly({...result,kind:'guide',topic:'fleet'} as any),null);
+ assert.deepEqual(guideResultOnly({kind:'guide',topic:'fleet',action:'none',group:'auto',ordinal:-1}),{kind:'guide',topic:'fleet',action:'none',group:'auto',ordinal:-1});
+ assert.equal(GUIDE_ROLES.has('patient'),false);
+});
+test('real-session receiver fails closed before model and cannot return a record action',async()=>{
+ const {parseLiveGuideInput,guideResultOnly}=await import('./liveGuideContract.ts');
+ let calls=0;const origin='https://console.example.invalid';
+ const deps={enabled:true,allowedOrigin:origin,mode:'live-guide' as const,parse:parseLiveGuideInput,filter:guideResultOnly,authenticate:async(req:Request)=>req.headers.get('authorization')==='Bearer operator'?'fixture-operator':null,interpret:async()=>{calls++;return result;}};
+ const body={version:1,signals:['find','fleet'],activeTopic:'none'};
+ const req=(headers:Record<string,string>={},value:unknown=body)=>new Request('https://example.invalid/ivi-intent',{method:'POST',headers:{origin,authorization:'Bearer operator','x-ivi-preview':'live-guide',...headers},body:JSON.stringify(value)});
+ const handler=createHandler(deps);
+ assert.equal((await createHandler({...deps,enabled:false})(req())).status,403);
+ assert.equal((await handler(req({'x-ivi-preview':'synthetic'}))).status,403);
+ assert.equal((await handler(req({origin:'https://other.invalid'}))).status,403);
+ assert.equal((await handler(req({authorization:'Bearer patient'}))).status,401);
+ assert.equal((await handler(req({}, {...body,question:'private text'}))).status,400);
+ assert.equal(calls,0);
+ const response=await handler(req());assert.equal(response.status,200);assert.match(await response.text(),/"type":"unavailable"/);assert.equal(calls,1);
+});
+
+test('live provider schema offers only guide/unsupported, and no record context',async()=>{
+ const {parseLiveGuideInput}=await import('./liveGuideContract.ts');
+ const safe=parseLiveGuideInput({version:1,signals:['find','fleet'],activeTopic:'none'})!;
+ let payload:any;const transport=async(_:any,init:any)=>{payload=JSON.parse(init.body);return Response.json({output:[{type:'function_call',name:'interpret_console_intent',arguments:JSON.stringify({intent:result})}]});};
+ assert.equal(await interpret(safe,(...names)=>names.includes('OPENAI_API_KEY')?'test':'',new AbortController().signal,transport as typeof fetch,undefined,undefined,true),null);
+ assert.equal(payload.tools[0].parameters.properties.intent.anyOf.length,2);
+ assert.deepEqual(JSON.parse(payload.input[1].content),safe);
+ assert.equal(payload.store,false);
+});

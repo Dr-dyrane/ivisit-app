@@ -1,5 +1,5 @@
 import {parseInput,type Input,type Intent} from "./contracts.ts";
-type Dependencies={enabled:boolean;allowedOrigin:string;authenticate:(req:Request)=>Promise<string|null>;interpret:(input:Input,signal:AbortSignal,progress:(stage:"interpreting"|"fallback")=>void,diagnostic:(code:string)=>void)=>Promise<Intent|null>};
+type Dependencies={enabled:boolean;allowedOrigin:string;mode?:"synthetic"|"live-guide";parse?:(value:unknown)=>Input|null;filter?:(value:Intent|null)=>Intent|null;authenticate:(req:Request)=>Promise<string|null>;interpret:(input:Input,signal:AbortSignal,progress:(stage:"interpreting"|"fallback")=>void,diagnostic:(code:string)=>void)=>Promise<Intent|null>};
 export function createHandler(deps:Dependencies){
   // Per-instance rate limit plus a small global in-flight cap. No request logs.
   const slots=new Map<string,number[]>();let inFlight=0;
@@ -9,7 +9,7 @@ export function createHandler(deps:Dependencies){
     if(!deps.enabled||origin!==deps.allowedOrigin)return json(403,"disabled");
     if(req.method==="OPTIONS")return new Response(null,{status:204,headers});
     if(req.method!=="POST")return json(405,"method");
-    if(req.headers.get("x-ivi-preview")!=="synthetic")return json(403,"disabled");
+    if(req.headers.get("x-ivi-preview")!==(deps.mode||"synthetic"))return json(403,"disabled");
     let actor:string|null=null;try{actor=await deps.authenticate(req);}catch{return json(503,"unavailable");}
     if(!actor)return json(401,"unauthorized");
     if(Number(req.headers.get("content-length"))>2048)return json(413,"too_large");
@@ -19,7 +19,7 @@ export function createHandler(deps:Dependencies){
       while(true){const part=await reader.read();if(part.done)break;size+=part.value.byteLength;if(size>2048){await reader.cancel();return json(413,"too_large");}chunks.push(part.value);}
       const combined=new Uint8Array(size);let offset=0;for(const chunk of chunks){combined.set(chunk,offset);offset+=chunk.length;}raw=new TextDecoder().decode(combined);
     }catch{return json(400,"invalid");}
-    let input:Input|null;try{input=parseInput(JSON.parse(raw));}catch{return json(400,"invalid");}if(!input)return json(400,"invalid");
+    let input:Input|null;try{input=(deps.parse||parseInput)(JSON.parse(raw));}catch{return json(400,"invalid");}if(!input)return json(400,"invalid");
     const now=Date.now();for(const [id,times] of slots){const live=times.filter(t=>now-t<3600000);if(live.length)slots.set(id,live);else slots.delete(id);}
     const times=slots.get(actor)||[];
     if(times.length>=40||times.filter(t=>now-t<60000).length>=6||inFlight>=3)return json(429,"rate_limited");
@@ -28,7 +28,7 @@ export function createHandler(deps:Dependencies){
     const body=new ReadableStream<Uint8Array>({
       async start(stream){
         const push=(event:unknown)=>{if(!abort.signal.aborted)stream.enqueue(new TextEncoder().encode(JSON.stringify(event)+"\n"));};
-        try{let reason="unavailable";const intent=await deps.interpret(input!,abort.signal,stage=>push({type:"progress",stage}),code=>{if(/^[a-z0-9_]{1,72}$/.test(code))reason=code;});push(intent?{type:"intent",intent}:{type:"unavailable",reason});}
+        try{let reason="unavailable";let intent=await deps.interpret(input!,abort.signal,stage=>push({type:"progress",stage}),code=>{if(/^[a-z0-9_]{1,72}$/.test(code))reason=code;});if(deps.filter)intent=deps.filter(intent);push(intent?{type:"intent",intent}:{type:"unavailable",reason});}
         catch{try{push({type:"unavailable"});}catch{}}
         finally{inFlight--;req.signal.removeEventListener("abort",cancel);try{stream.close();}catch{}}
       },cancel(){abort.abort();}
