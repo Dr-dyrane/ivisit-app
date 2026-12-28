@@ -1,1 +1,1 @@
-*.rollback.sql -text
+*.rollback.sql -text whitespace=cr-at-eol

@@ -1,0 +1,219 @@
+{
+  "functions": 30,
+  "exactBodyMatches": 30,
+  "policies": 9,
+  "triggers": 9,
+  "column": true,
+  "acl": [
+    {
+      "anon": false,
+      "args": "p_request_id uuid, p_payout_id text, p_stripe_account_id text, p_amount numeric, p_currency text, p_state text",
+      "auth": false,
+      "name": "apply_organization_payout_state",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_payout_id text, p_stripe_account_id text, p_amount numeric, p_provider_response jsonb",
+      "auth": false,
+      "name": "apply_stripe_payout_paid",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_path text",
+      "auth": true,
+      "name": "can_remove_unsubmitted_onboarding_evidence",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "request_uuid text",
+      "auth": true,
+      "name": "cancel_bed_reservation",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_request_id uuid, p_hospital_id uuid, p_bed_number text",
+      "auth": true,
+      "name": "console_accept_bed_emergency",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_payload jsonb",
+      "auth": true,
+      "name": "console_create_emergency_request",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_request_id uuid, p_ambulance_id uuid, p_hospital_id uuid, p_hospital_name text, p_bed_number text, p_responder_name text, p_responder_phone text, p_responder_vehicle_type text, p_responder_vehicle_plate text",
+      "auth": true,
+      "name": "console_dispatch_emergency",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_target_profile_id uuid, p_expected_organization_id uuid, p_expected_updated_at timestamp with time zone",
+      "auth": true,
+      "name": "depart_organization_staff",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "request_uuid text",
+      "auth": true,
+      "name": "discharge_patient",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_request_id uuid, p_reason text",
+      "auth": true,
+      "name": "dispatcher_release_responder_assignment",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_visit_id uuid",
+      "auth": true,
+      "name": "ensure_async_consult_room",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_request_id uuid",
+      "auth": true,
+      "name": "ensure_emergency_chat_room",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_ambulance_id uuid, p_request_id uuid",
+      "auth": true,
+      "name": "get_ambulance_dispatch_readiness",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_organization_id uuid",
+      "auth": true,
+      "name": "get_eligible_ambulance_responders",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_organization_id uuid, p_request_id uuid",
+      "auth": true,
+      "name": "get_organization_payout_receipt",
+      "service": true
+    },
+    {
+      "anon": true,
+      "args": "",
+      "auth": true,
+      "name": "guard_departed_doctor",
+      "service": true
+    },
+    {
+      "anon": true,
+      "args": "",
+      "auth": true,
+      "name": "guard_departed_staff_assignment",
+      "service": true
+    },
+    {
+      "anon": true,
+      "args": "",
+      "auth": true,
+      "name": "guard_departed_staff_profile",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_room_id uuid, p_message_id uuid",
+      "auth": true,
+      "name": "mark_async_consult_room_read",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "",
+      "auth": false,
+      "name": "notify_support_ticket_status_change",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_visit_id uuid",
+      "auth": true,
+      "name": "p_can_read_visit",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_room_id uuid",
+      "auth": true,
+      "name": "p_is_async_consult_participant",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "",
+      "auth": true,
+      "name": "p_is_departed_staff",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_room_id uuid",
+      "auth": true,
+      "name": "p_is_emergency_chat_participant",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_payload jsonb",
+      "auth": true,
+      "name": "provision_console_organization",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_organization_id uuid, p_existing_facility_id uuid, p_name text, p_address text, p_latitude double precision, p_longitude double precision, p_documents jsonb",
+      "auth": true,
+      "name": "request_additional_hospital",
+      "service": false
+    },
+    {
+      "anon": false,
+      "args": "p_actor_id uuid, p_organization_id uuid, p_request_id uuid, p_amount numeric, p_currency text",
+      "auth": false,
+      "name": "reserve_organization_payout",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_room_id uuid, p_body text, p_kind text, p_client_message_id text, p_metadata jsonb, p_attachment_storage_path text, p_attachment_mime_type text, p_attachment_size_bytes bigint, p_attachment_duration_ms integer",
+      "auth": true,
+      "name": "send_async_consult_message",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_ambulance_id uuid, p_responder_id uuid",
+      "auth": true,
+      "name": "staff_ambulance_responder",
+      "service": true
+    },
+    {
+      "anon": false,
+      "args": "p_visit_id uuid, p_action text, p_scheduled_start_at timestamp with time zone, p_reason text",
+      "auth": true,
+      "name": "transition_scheduled_visit",
+      "service": true
+    }
+  ]
+}

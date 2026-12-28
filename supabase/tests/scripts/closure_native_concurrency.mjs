@@ -70,4 +70,3 @@ try{
  console.log('PASS payout independent sessions: same-ID retry, different-ID overspend, duplicate reversal exact once, scoped receipts');
  console.log('PASS native scoped concurrency. No hosted data or provider requests.');
 }finally{for(const c of connections.reverse())await c.end().catch(()=>{});await pg.stop().catch(()=>{})}
-
