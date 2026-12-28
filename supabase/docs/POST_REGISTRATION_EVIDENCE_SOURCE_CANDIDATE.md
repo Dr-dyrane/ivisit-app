@@ -4,7 +4,7 @@ Base: App ecdac8ee. Existing migration contribution rule: extend the core RPC pi
 
 ## Scope and receiver
 Use the explicit payload action `append_verification_evidence` with `organizationId`, explicit `facilityId` (UUID for facility evidence; JSON null for organization evidence), and 1–3 existing onboarding upload descriptors. Only the current complete scoped org-admin on an active verified org may append; an optional facility must belong to the org, be verified, and not be retired. Pending/changes-requested registration stays on its existing flow. Reusing the initial registration RPC without this action is unsafe because it implicitly targets the founder's first facility. Using the additional-facility RPC also cannot append to an existing facility.
- 
+
 This action verifies the actor-private storage path, stored MIME and size, matching extension, and exact linked document association; payload size/MIME do not grant authority. Conflict cannot reassign a document; exact retries return its ID and actual review status. The batch is atomic. Review stays pending for new evidence, without changing facility/organization verification or creating another claim.
 
 ## Consumer contract and release requirements
