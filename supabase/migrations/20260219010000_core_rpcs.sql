@@ -2335,7 +2335,7 @@ BEGIN
         WHERE request.id = p_request_id;
     END IF;
 
-    IF v_actor_id IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
+    IF v_actor_id IS NULL OR v_actor_role IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
         RAISE EXCEPTION 'Unauthorized';
     END IF;
 
@@ -2381,7 +2381,7 @@ BEGIN
     FROM public.profiles
     WHERE id = v_actor_id;
 
-    IF v_actor_id IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
+    IF v_actor_id IS NULL OR v_actor_role IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
         RAISE EXCEPTION 'Unauthorized';
     END IF;
 
@@ -2450,7 +2450,7 @@ BEGIN
     WHERE id = v_actor_id;
 
     IF NOT v_is_service_role
-       AND (v_actor_id IS NULL OR v_actor_role NOT IN ('admin', 'org_admin')) THEN
+       AND (v_actor_id IS NULL OR v_actor_role IS NULL OR v_actor_role NOT IN ('admin', 'org_admin')) THEN
         RAISE EXCEPTION 'Unauthorized';
     END IF;
 
@@ -3416,7 +3416,7 @@ BEGIN
     FROM public.profiles actor
     WHERE actor.id = v_actor_id;
 
-    IF v_actor_id IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
+    IF v_actor_id IS NULL OR v_actor_role IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
         RAISE EXCEPTION 'Unauthorized';
     END IF;
 
@@ -3424,15 +3424,19 @@ BEGIN
     INTO v_request_dispatch_org_id, v_request_hospital_org_id
     FROM public.emergency_requests request
     LEFT JOIN public.hospitals hospital ON hospital.id = request.hospital_id
-    WHERE request.id = p_request_id;
+    WHERE request.id = p_request_id
+    FOR UPDATE OF request;
 
     IF NOT FOUND THEN
         RETURN jsonb_build_object('success', false, 'error', 'Emergency request not found');
     END IF;
 
-    IF v_actor_role <> 'admin'
-       AND v_actor_org_id IS DISTINCT FROM v_request_dispatch_org_id
-       AND v_actor_org_id IS DISTINCT FROM v_request_hospital_org_id THEN
+    IF v_actor_role <> 'admin' AND (
+       v_actor_org_id IS NULL OR (
+           v_actor_org_id IS DISTINCT FROM v_request_dispatch_org_id
+           AND v_actor_org_id IS DISTINCT FROM v_request_hospital_org_id
+       )
+    ) THEN
         RAISE EXCEPTION 'Unauthorized: request outside actor organization';
     END IF;
 
@@ -4050,7 +4054,7 @@ BEGIN
     FROM public.profiles
     WHERE id = v_actor_id;
 
-    IF v_actor_id IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
+    IF v_actor_id IS NULL OR v_actor_role IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
         RAISE EXCEPTION 'Unauthorized';
     END IF;
 
@@ -4360,7 +4364,7 @@ BEGIN
     WHERE profile.id = v_actor_id;
 
     IF NOT v_is_service_role
-       AND (v_actor_id IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher')) THEN
+       AND (v_actor_id IS NULL OR v_actor_role IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher')) THEN
         RAISE EXCEPTION 'Unauthorized';
     END IF;
 
@@ -4512,7 +4516,7 @@ BEGIN
     FROM public.profiles
     WHERE id = v_actor_id;
 
-    IF v_actor_id IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
+    IF v_actor_id IS NULL OR v_actor_role IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
         RAISE EXCEPTION 'Unauthorized';
     END IF;
 
@@ -4585,23 +4589,30 @@ BEGIN
         RAISE EXCEPTION 'Unauthorized: target hospital outside actor organization';
     END IF;
 
-    UPDATE public.emergency_requests er
-    SET hospital_id = COALESCE(v_effective_hospital_id, er.hospital_id),
-        hospital_name = COALESCE(v_effective_hospital_name, er.hospital_name),
-        bed_number = COALESCE(NULLIF(p_bed_number, ''), er.bed_number),
-        updated_at = NOW()
-    WHERE er.id = p_request_id;
+    -- A rejected offer must not leave a different destination or bed on the request.
+    -- Preserve the established structured failure receipt while rolling back the
+    -- whole attempted mutation in this subtransaction.
+    BEGIN
+        UPDATE public.emergency_requests er
+        SET hospital_id = COALESCE(v_effective_hospital_id, er.hospital_id),
+            hospital_name = COALESCE(v_effective_hospital_name, er.hospital_name),
+            bed_number = COALESCE(NULLIF(p_bed_number, ''), er.bed_number),
+            updated_at = NOW()
+        WHERE er.id = p_request_id;
 
-    v_offer_result := public.offer_responder_assignment(
-        p_request_id,
-        p_ambulance_id,
-        v_actor_id,
-        'console_dispatch_emergency'
-    );
+        v_offer_result := public.offer_responder_assignment(
+            p_request_id,
+            p_ambulance_id,
+            v_actor_id,
+            'console_dispatch_emergency'
+        );
 
-    IF COALESCE((v_offer_result->>'success')::BOOLEAN, false) = false THEN
+        IF COALESCE((v_offer_result->>'success')::BOOLEAN, false) = false THEN
+            RAISE EXCEPTION USING ERRCODE = 'IV001', MESSAGE = 'Responder offer was rejected';
+        END IF;
+    EXCEPTION WHEN SQLSTATE 'IV001' THEN
         RETURN v_offer_result;
-    END IF;
+    END;
 
     SELECT * INTO v_updated
     FROM public.emergency_requests
