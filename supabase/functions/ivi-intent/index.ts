@@ -6,6 +6,7 @@ import {createHandler} from "./handler.ts";
 import {interpret} from "./provider.ts";
 import {authenticatePreview} from "./previewAuth.ts";
 import {GUIDE_ROLES,parseLiveGuideInput,guideResultOnly} from "./liveGuideContract.ts";
+import {createPublicGuideCache} from "./publicGuideCache.ts";
 // Disabled by default; only explicitly allowlisted synthetic test accounts.
 // No live records, service-role key or mutation authority.
 const tokenHash=getEnv("IVI_SYNTHETIC_TOKEN_HASH"),expires=getEnv("IVI_SYNTHETIC_TOKEN_EXPIRES");
@@ -39,6 +40,6 @@ const liveGuide=createHandler({
     if(profileError)throw profileError;
     return profile?.staff_departed_at===null&&GUIDE_ROLES.has(profile.role)?data.user.id:null;
  },
- interpret:(input,signal,progress,diagnostic)=>interpret(input,getEnv,signal,fetch,progress,diagnostic,true),
+ interpret:createPublicGuideCache((input,signal,progress,diagnostic)=>interpret(input,getEnv,signal,fetch,progress,diagnostic,true)),
 });
 serve(req=>req.headers.get("origin")===liveOrigin&&liveOrigin?liveGuide(req):synthetic(req));
