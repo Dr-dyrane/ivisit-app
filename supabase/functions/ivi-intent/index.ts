@@ -35,9 +35,9 @@ const liveGuide=createHandler({
     const header=getAuthorizationHeader(req);if(!/^Bearer\s+\S+$/i.test(header))return null;
     const client=createUserClient(header);const {data,error}=await client.auth.getUser();
     if(error||!data?.user?.id)return null; if(!liveRelease&&(!liveTestActors.has(data.user.id)||!Number.isFinite(Date.parse(liveTestExpires))||Date.parse(liveTestExpires)<=Date.now()))return null;
-    const {data:profile,error:profileError}=await client.from("profiles").select("role,is_active").eq("id",data.user.id).maybeSingle();
+    const {data:profile,error:profileError}=await client.from("profiles").select("role,staff_departed_at").eq("id",data.user.id).maybeSingle();
     if(profileError)throw profileError;
-    return profile?.is_active===true&&GUIDE_ROLES.has(profile.role)?data.user.id:null;
+    return profile?.staff_departed_at===null&&GUIDE_ROLES.has(profile.role)?data.user.id:null;
  },
  interpret:(input,signal,progress,diagnostic)=>interpret(input,getEnv,signal,fetch,progress,diagnostic,true),
 });
