@@ -1,5 +1,5 @@
 import {parseInput,type Input,type Intent} from "./contracts.ts";
-type Dependencies={enabled:boolean;allowedOrigin:string;authenticate:(req:Request)=>Promise<string|null>;interpret:(input:Input,signal:AbortSignal,progress:(stage:"interpreting"|"fallback")=>void)=>Promise<Intent|null>};
+type Dependencies={enabled:boolean;allowedOrigin:string;authenticate:(req:Request)=>Promise<string|null>;interpret:(input:Input,signal:AbortSignal,progress:(stage:"interpreting"|"fallback")=>void,diagnostic:(code:string)=>void)=>Promise<Intent|null>};
 export function createHandler(deps:Dependencies){
   // Per-instance rate limit plus a small global in-flight cap. No request logs.
   const slots=new Map<string,number[]>();let inFlight=0;
@@ -28,7 +28,7 @@ export function createHandler(deps:Dependencies){
     const body=new ReadableStream<Uint8Array>({
       async start(stream){
         const push=(event:unknown)=>{if(!abort.signal.aborted)stream.enqueue(new TextEncoder().encode(JSON.stringify(event)+"\n"));};
-        try{const intent=await deps.interpret(input!,abort.signal,stage=>push({type:"progress",stage}));push(intent?{type:"intent",intent}:{type:"unavailable"});}
+        try{let reason="unavailable";const intent=await deps.interpret(input!,abort.signal,stage=>push({type:"progress",stage}),code=>{if(/^[a-z0-9_]{1,72}$/.test(code))reason=code;});push(intent?{type:"intent",intent}:{type:"unavailable",reason});}
         catch{try{push({type:"unavailable"});}catch{}}
         finally{inFlight--;req.signal.removeEventListener("abort",cancel);try{stream.close();}catch{}}
       },cancel(){abort.abort();}

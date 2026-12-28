@@ -18,5 +18,5 @@ serve(createHandler({
     const {data,error}=await createUserClient(header).auth.getUser();
     return !error&&data?.user?.id&&allowed.has(data.user.id)?data.user.id:null;
   },
-  interpret:(input,signal,progress)=>interpret(input,getEnv,signal,fetch,progress),
+  interpret:(input,signal,progress,diagnostic)=>interpret(input,getEnv,signal,fetch,progress,diagnostic),
 }));
