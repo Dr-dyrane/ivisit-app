@@ -14,13 +14,13 @@ test("contract blocks extra keys, contact details, IDs, and invented action",()=
 });
 test("OpenAI strict tool result is interpreted without record context or storage",async()=>{
   const calls:any[]=[];
-  const transport=async(url:any,init:any)=>{calls.push([url,JSON.parse(init.body)]);return Response.json({output:[{type:"function_call",name:"interpret_console_intent",arguments:JSON.stringify(result)}]});};
+  const transport=async(url:any,init:any)=>{calls.push([url,JSON.parse(init.body)]);return Response.json({output:[{type:"function_call",name:"interpret_console_intent",arguments:JSON.stringify({intent:result})}]});};
   assert.deepEqual(await interpret(input,(...names)=>names.includes("OPENAI_API_KEY")?"test":"",new AbortController().signal,transport as typeof fetch),result);
-  assert.equal(calls.length,1);const body=calls[0][1];assert.equal(body.store,false);assert.equal(body.tools[0].strict,true);assert.deepEqual(JSON.parse(body.input[1].content),input);
+  assert.equal(calls.length,1);const body=calls[0][1];assert.equal(body.store,false);assert.equal(body.tools[0].strict,true);assert.equal(body.tools[0].parameters.properties.intent.anyOf.length,4);assert.deepEqual(JSON.parse(body.input[1].content),input);
 });
 test("invalid or injected provider result cannot execute; Anthropic fallback is checked",async()=>{
   const calls:string[]=[];const progress:string[]=[];
-  const transport=async(url:any)=>{calls.push(url);return calls.length===1?Response.json({output:[{type:"function_call",name:"interpret_console_intent",arguments:JSON.stringify({...result,action:"delete"})}]}):Response.json({content:[{type:"tool_use",name:"interpret_console_intent",input:result}]});};
+  const transport=async(url:any)=>{calls.push(url);return calls.length===1?Response.json({output:[{type:"function_call",name:"interpret_console_intent",arguments:JSON.stringify({intent:{...result,action:"delete"}})}]}):Response.json({content:[{type:"tool_use",name:"interpret_console_intent",input:result}]});};
   assert.deepEqual(await interpret(input,(...names)=>names.includes("IVI_ALLOW_ANTHROPIC_FALLBACK")?"true":names.some(n=>n.endsWith("API_KEY"))?"test":"",new AbortController().signal,transport as typeof fetch,stage=>progress.push(stage)),result);
   assert.equal(calls.length,2);assert.deepEqual(progress,["interpreting","fallback"]);
 });
@@ -30,7 +30,7 @@ test("no provider, abort, multiple tool calls and outage yield no result",async(
   assert.equal(await interpret(input,()=>"",new AbortController().signal,fails as typeof fetch),null);
   assert.equal(await interpret(input,()=>"key",aborted.signal,fails as typeof fetch),null);
   assert.equal(await interpret(input,()=>"key",new AbortController().signal,fails as typeof fetch),null);
-  const multiple=async()=>Response.json({output:[0,1].map(()=>({type:"function_call",name:"interpret_console_intent",arguments:JSON.stringify(result)}))});
+  const multiple=async()=>Response.json({output:[0,1].map(()=>({type:"function_call",name:"interpret_console_intent",arguments:JSON.stringify({intent:result})}))});
   assert.equal(await interpret(input,(...names)=>names.includes("OPENAI_API_KEY")?"key":"",new AbortController().signal,multiple as typeof fetch),null);
 });
 test("server rejects disabled, foreign origin and denied principals before provider work; streams actual events",async()=>{

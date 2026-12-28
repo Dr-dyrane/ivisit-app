@@ -18,6 +18,21 @@ export const SCHEMA = {type:"object",additionalProperties:false,required:["kind"
   kind:{type:"string",enum:["review","guide","unsupported"]},topic:{type:"string",enum:[...TOPICS,"none"]},
   action:{type:"string",enum:[...ACTIONS,"none"]},group:{type:"string",enum:GROUPS},ordinal:{type:"integer",minimum:-1,maximum:3},
 }} as const;
+// Strict provider schema represents the legal combinations, not just field types.
+const branch=(kind:string,topic:readonly string[],action:readonly string[],group:readonly string[],ordinal:readonly number[])=>({
+  type:"object",additionalProperties:false,required:["kind","topic","action","group","ordinal"],properties:{
+    kind:{type:"string",enum:[kind]},topic:{type:"string",enum:topic},action:{type:"string",enum:action},group:{type:"string",enum:group},ordinal:{type:"integer",enum:ordinal},
+  },
+});
+export const OPENAI_SCHEMA={type:"object",additionalProperties:false,required:["intent"],properties:{intent:{anyOf:[
+  branch("review",["none"],["oldest","wait","why","rest","assign"],GROUPS,[-1]),
+  branch("review",["none"],["inspect","open"],GROUPS,[-1,0,1,2,3]),
+  branch("guide",TOPICS,["none"],["auto"],[-1]),
+  branch("unsupported",["none"],["none"],["auto"],[-1]),
+]}}} as const;
+export function parseOpenAIIntent(value:unknown):Intent|null{
+  return exact(value,["intent"])?parseIntent(value.intent):null;
+}
 export function parseInput(v: unknown): Input | null {
   if(!exact(v,["question","context","activeGroup","activeTopic"]))return null;
   if(typeof v.question!=="string"||!v.question.trim()||v.question.length>160||!member(["review","guide"],v.context)||!member(GROUPS,v.activeGroup)||!member([...TOPICS,"none"],v.activeTopic))return null;
