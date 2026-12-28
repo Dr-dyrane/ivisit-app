@@ -1,0 +1,7 @@
+# Integrated candidate checkpoint (2026-12-27 19:47 PT)
+
+- Verified live hygiene receipt: App main `bdfeaab8`; Console main `d0267460`; all eleven migration pillar blobs match; 6,865 ID mappings resolve, settlement RPCs service-only, temporary version removed and history repaired. No clinical rows changed.
+- App candidate: staff, payout, evidence, notifications and SQL consolidation isolated from main. Staff and payout PGlite fixtures rerun against combined source PASS; shared SQL 17 contracts and 6 payment/webhook checks PASS. Targeted retirement native replay has exact before/after catalog equality, three discovery tests pass. None of these new candidate authority paths is live.
+- Integrated Console candidate `50451202`: CRACO 446 suites / 2,879 tests PASS with loopback test-only Supabase environment; 722 high-confidence data-contract references passed. Focused 9 suites / 55 tests PASS. No real financial or clinical action.
+- Unresolved: evidence queue category (verified/null-facility), durable retry and Storage race, exact notification destinations; staff concurrency, all RLS/Storage/realtime, patient rehydration and Console consumer; payout provider TEST and multi-session proof, ambiguous result reconciliation, ledger UI semantics and stable ID retained through page restart. Do not enable until verified. Physical PWA and original 71-workflow screenshot evidence run remain separate.
+- Insurance research explicitly deferred until partners are contracted (Lebanon pilot); no implementation or partner outreach.
