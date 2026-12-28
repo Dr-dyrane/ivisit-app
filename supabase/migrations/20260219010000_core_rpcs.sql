@@ -10327,7 +10327,9 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION public._retirement_lock_hospitals(uuid[]) FROM PUBLIC,anon,authenticated,service_role;
 
-CREATE FUNCTION public._retirement_unused_scope_blockers(hid uuid) RETURNS jsonb
+-- Retain the four effective helper stages; define each directly under its
+-- final catalog name rather than accumulating successive alias renames.
+CREATE FUNCTION public._retirement_unused_scope_blockers_base(hid uuid) RETURNS jsonb
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
 WITH a AS (SELECT id FROM public.ambulances WHERE hospital_id=hid),
  d AS (SELECT id FROM public.doctors WHERE hospital_id=hid),
@@ -10361,7 +10363,7 @@ SELECT jsonb_build_object(
    OR bed_availability IS DISTINCT FROM '{}'::jsonb OR ambulances_count IS DISTINCT FROM 0 OR ambulance_availability IS DISTINCT FROM '{}'::jsonb)
 );
 $$;
-REVOKE ALL ON FUNCTION public._retirement_unused_scope_blockers(uuid) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public._retirement_unused_scope_blockers_base(uuid) FROM PUBLIC,anon,authenticated,service_role;
 
 -- Direct affiliation writers cannot attach to a retired marker; AFTER trigger
 -- observes final row after all normalizers. FOR SHARE ensures even an old RR
@@ -10508,59 +10510,11 @@ SELECT COALESCE(array_agg(id ORDER BY id),ARRAY[]::uuid[]) FROM all_ids WHERE id
 $$;
 REVOKE ALL ON FUNCTION public._retirement_scope_refs(jsonb,text) FROM PUBLIC,anon,authenticated,service_role;
 
-CREATE FUNCTION public._retirement_indirect_fence() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
-DECLARE olddoc jsonb; newdoc jsonb; j jsonb; ids uuid[]:=ARRAY[]::uuid[]; resolved uuid[]; orgs uuid[]:=ARRAY[]::uuid[]; org_id uuid; h record; x uuid; scoped_orgs uuid[];
-BEGIN
- IF TG_OP<>'INSERT' THEN olddoc:=to_jsonb(OLD); END IF;
- IF TG_OP<>'DELETE' THEN newdoc:=to_jsonb(NEW); END IF;
- FOREACH j IN ARRAY ARRAY[olddoc,newdoc] LOOP
-  IF j IS NULL THEN CONTINUE; END IF;
-  resolved:=public._retirement_scope_refs(j,TG_TABLE_NAME);
-  ids:=ids||resolved;
-  -- Only genuinely unassociated organization-level money is ambiguous.
-  -- Canonical patient wallet top-up has NULL organization_id (not a bypass
-  -- for an arbitrary org-linked row). Known Stripe payout is org-level,
-  -- but we still retain historical payout as ambiguous unless exact
-  -- settlement proof is separately established.
-  IF TG_TABLE_NAME='payments' AND cardinality(resolved)=0 THEN
-   org_id:=(j->>'organization_id')::uuid;
-   IF org_id IS NOT NULL THEN orgs:=orgs||org_id; END IF;
-  ELSIF TG_TABLE_NAME='wallet_ledger' AND cardinality(resolved)=0 THEN
-   SELECT organization_id INTO org_id FROM public.organization_wallets WHERE id=public._retirement_uuid_or_null(j->>'wallet_id');
-   IF org_id IS NOT NULL AND NOT COALESCE((
-    j->>'transaction_type' IS NOT DISTINCT FROM 'payout'
-    AND j->>'reference_id' IS NULL
-    AND j->'metadata'->>'source' IS NOT DISTINCT FROM 'stripe-webhook'
-    AND j->>'external_reference' ~ '^po_[A-Za-z0-9]+$'
-    AND j->'metadata'->>'stripe_account_id' IS NOT NULL
-    AND EXISTS (SELECT 1 FROM public.organizations o WHERE o.id=org_id AND o.stripe_account_id=j->'metadata'->>'stripe_account_id')
-    AND j->>'idempotency_key' IS NOT DISTINCT FROM ('stripe:payout:'||(j->'metadata'->>'stripe_account_id')||':'||(j->>'external_reference'))
-   ),false) THEN orgs:=orgs||org_id; END IF;
-  END IF;
- END LOOP;
- -- Serialize ambiguous financial writers with approval on every current
- -- facility of their org, including previously retired rows. No full-table lock.
- SELECT COALESCE(array_agg(id),ARRAY[]::uuid[]) INTO scoped_orgs FROM public.hospitals WHERE organization_id=ANY(orgs);
- ids:=ids||scoped_orgs;
- PERFORM public._retirement_lock_hospitals(ids);
- FOR h IN SELECT id, retired_at FROM public.hospitals WHERE id=ANY(ids) ORDER BY id FOR SHARE LOOP
-  IF h.retired_at IS NOT NULL THEN RAISE EXCEPTION 'Retired facility financial or clinical association denied' USING ERRCODE='42501'; END IF;
- END LOOP;
- RETURN NULL;
-END $$;
-REVOKE ALL ON FUNCTION public._retirement_indirect_fence() FROM PUBLIC,anon,authenticated,service_role;
-DO $$
-DECLARE n text;
-BEGIN
- FOREACH n IN ARRAY ARRAY['emergency_requests','visits','emergency_status_transitions','emergency_responder_assignments','ambulance_staff_assignments','emergency_doctor_assignments','doctor_schedules','insurance_billing','payments','wallet_ledger','emergency_chat_rooms','organization_verification_documents'] LOOP
-  EXECUTE format('CREATE TRIGGER zzz_retirement_indirect_fence AFTER INSERT OR UPDATE OR DELETE ON public.%I FOR EACH ROW EXECUTE FUNCTION public._retirement_indirect_fence()',n);
- END LOOP;
-END $$;
+
+
 
 -- Expand strict gate; no historical deletion or externally inferred settlement.
-ALTER FUNCTION public._retirement_unused_scope_blockers(uuid) RENAME TO _retirement_unused_scope_blockers_base;
-CREATE FUNCTION public._retirement_unused_scope_blockers(hid uuid) RETURNS jsonb
+CREATE FUNCTION public._retirement_unused_scope_blockers_indirect(hid uuid) RETURNS jsonb
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
  SELECT public._retirement_unused_scope_blockers_base(hid)||jsonb_build_object(
  'indirect_payment',(SELECT count(*) FROM public.payments p WHERE hid=ANY(public._retirement_scope_refs(to_jsonb(p),'payments'))),
@@ -10571,23 +10525,13 @@ LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
  'indirect_chat',(SELECT count(*) FROM public.emergency_chat_rooms x WHERE hid=ANY(public._retirement_scope_refs(to_jsonb(x),'emergency_chat_rooms')))
  );
 $$;
-REVOKE ALL ON FUNCTION public._retirement_unused_scope_blockers(uuid) FROM PUBLIC,anon,authenticated,service_role;
-
--- Approved event created by private kernel in same transaction, then update.
--- Only authenticated RPC access; even with service_role bypassrls no invoke.
-CREATE FUNCTION public.approve_hospital_retirement_review(hid uuid,token uuid,note text)
-RETURNS jsonb LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
- SELECT public._approve_unused_hospital_retirement(hid,token,note);
-$$;
-REVOKE ALL ON FUNCTION public.approve_hospital_retirement_review(uuid,uuid,text) FROM PUBLIC,anon,service_role;
-GRANT EXECUTE ON FUNCTION public.approve_hospital_retirement_review(uuid,uuid,text) TO authenticated;
+REVOKE ALL ON FUNCTION public._retirement_unused_scope_blockers_indirect(uuid) FROM PUBLIC,anon,authenticated,service_role;
 
 -- Follow-up: canonical source org_structure normalize_hospital_bed_state
 -- always materializes four zero keys for a new unused hospital. Do not
 -- manufacture emptiness by resetting inventory: recognize exact existing zero
 -- representation in the blocker. Apply after indirect fence, before discovery.
-ALTER FUNCTION public._retirement_unused_scope_blockers(uuid) RENAME TO _retirement_unused_scope_blockers_indirect;
-CREATE FUNCTION public._retirement_unused_scope_blockers(hid uuid) RETURNS jsonb
+CREATE FUNCTION public._retirement_unused_scope_blockers_normalized(hid uuid) RETURNS jsonb
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
  SELECT public._retirement_unused_scope_blockers_indirect(hid)||jsonb_build_object(
  'unknown_or_nonzero_capacity',(SELECT count(*) FROM public.hospitals h WHERE id=hid AND
@@ -10596,7 +10540,7 @@ LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
   OR ambulances_count IS DISTINCT FROM 0 OR ambulance_availability IS DISTINCT FROM '{}'::jsonb))
  );
 $$;
-REVOKE ALL ON FUNCTION public._retirement_unused_scope_blockers(uuid) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public._retirement_unused_scope_blockers_normalized(uuid) FROM PUBLIC,anon,authenticated,service_role;
 
 -- Review-only overlay. Apply only after marker exists in disposable fixture.
 CREATE FUNCTION public._retirement_discovery_text(value text) RETURNS text
@@ -10627,27 +10571,6 @@ BEGIN
 END $$;
 CREATE TRIGGER yy_retirement_guard_discovery_identity BEFORE INSERT OR UPDATE OF name,address,place_id ON public.hospitals FOR EACH ROW EXECUTE FUNCTION public._retirement_guard_discovery_identity();
 REVOKE ALL ON FUNCTION public._retirement_guard_discovery_identity() FROM PUBLIC,anon,authenticated,service_role;
-
--- Raw provider persistence and approval serialize against identical identity.
--- Approval must not retire if another canonical UUID already has that identity.
-CREATE OR REPLACE FUNCTION public.approve_hospital_retirement_review(hid uuid,token uuid,note text)
-RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
-DECLARE actor uuid:=auth.uid(); k text; verified_key text;
-BEGIN
- IF actor IS NULL OR NOT EXISTS(SELECT 1 FROM public.profiles WHERE id=actor AND role='admin') THEN RAISE EXCEPTION 'Forbidden' USING ERRCODE='42501'; END IF;
- SELECT public._retirement_discovery_identity_key(name,address) INTO k FROM public.hospitals WHERE id=hid;
- IF NOT FOUND THEN RAISE EXCEPTION 'Unknown facility'; END IF;
- IF NOT pg_try_advisory_xact_lock(hashtextextended(k,42)) THEN RAISE EXCEPTION 'Facility identity busy; retry' USING ERRCODE='55P03'; END IF;
- -- Acquire facility exclusive before touching its row, as private kernel does.
- IF NOT pg_try_advisory_xact_lock(hashtextextended('hospital-lifecycle:'||hid::text,0)) THEN RAISE EXCEPTION 'Facility busy; retry' USING ERRCODE='55P03'; END IF;
- SELECT public._retirement_discovery_identity_key(name,address) INTO verified_key FROM public.hospitals WHERE id=hid FOR UPDATE NOWAIT;
- IF verified_key IS DISTINCT FROM k THEN RAISE EXCEPTION 'Facility identity changed; retry'; END IF;
- IF EXISTS(SELECT 1 FROM public.hospitals h WHERE h.id<>hid AND public._retirement_discovery_identity_key(h.name,h.address)=k)
- THEN RETURN jsonb_build_object('state','blocked','blockers',jsonb_build_object('duplicate_identity',1)); END IF;
- RETURN public._approve_unused_hospital_retirement(hid,token,note);
-END $$;
-REVOKE ALL ON FUNCTION public.approve_hospital_retirement_review(uuid,uuid,text) FROM PUBLIC,anon,service_role;
-GRANT EXECUTE ON FUNCTION public.approve_hospital_retirement_review(uuid,uuid,text) TO authenticated;
 
 -- Privileged Edge only. Receives bounded candidate identities; returns ordinal
 -- matches only, no hospital records or private reasons. No RLS changes for
@@ -10728,7 +10651,7 @@ REVOKE ALL ON FUNCTION public._retirement_is_org_only_finance(jsonb,text,uuid) F
 
 -- A single shared org-finance key serializes truly unclassified org money with
 -- final approval. No unrelated organization facility rows locked.
-CREATE OR REPLACE FUNCTION public._retirement_indirect_fence() RETURNS trigger
+CREATE FUNCTION public._retirement_indirect_fence() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE olddoc jsonb; newdoc jsonb; j jsonb; ids uuid[]:=ARRAY[]::uuid[]; resolved uuid[]; orgs uuid[]:=ARRAY[]::uuid[]; org_id uuid; h record; k bigint;
 BEGIN
@@ -10767,10 +10690,16 @@ BEGIN
  RETURN NULL;
 END $$;
 REVOKE ALL ON FUNCTION public._retirement_indirect_fence() FROM PUBLIC,anon,authenticated,service_role;
+DO $$
+DECLARE n text;
+BEGIN
+ FOREACH n IN ARRAY ARRAY['emergency_requests','visits','emergency_status_transitions','emergency_responder_assignments','ambulance_staff_assignments','emergency_doctor_assignments','doctor_schedules','insurance_billing','payments','wallet_ledger','emergency_chat_rooms','organization_verification_documents'] LOOP
+  EXECUTE format('CREATE TRIGGER zzz_retirement_indirect_fence AFTER INSERT OR UPDATE OR DELETE ON public.%I FOR EACH ROW EXECUTE FUNCTION public._retirement_indirect_fence()',n);
+ END LOOP;
+END $$;
 
 -- Override broad historical org-level blockers only for canonical, proved
 -- organization-only entries. Keep explicit links (including camelCase).
-ALTER FUNCTION public._retirement_unused_scope_blockers(uuid) RENAME TO _retirement_unused_scope_blockers_normalized;
 CREATE FUNCTION public._retirement_unused_scope_blockers(hid uuid) RETURNS jsonb
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
  SELECT public._retirement_unused_scope_blockers_normalized(hid)||jsonb_build_object(
@@ -10791,7 +10720,7 @@ REVOKE ALL ON FUNCTION public._retirement_unused_scope_blockers(uuid) FROM PUBLI
 
 -- Integrate identity -> facility advisory -> row NOWAIT -> org-finance TRY.
 -- No waiting while holding exclusive facility resources.
-CREATE OR REPLACE FUNCTION public.approve_hospital_retirement_review(hid uuid,token uuid,note text)
+CREATE FUNCTION public.approve_hospital_retirement_review(hid uuid,token uuid,note text)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE actor uuid:=auth.uid(); k text; verified_key text; oid uuid;
 BEGIN

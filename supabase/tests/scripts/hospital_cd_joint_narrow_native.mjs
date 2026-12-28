@@ -5,7 +5,7 @@
  * run node this-file. Local loopback only. No live connection string accepted.
  */
 import { createRequire } from 'node:module';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import assert from 'node:assert/strict';import crypto from 'node:crypto';
 const tool=process.env.RETIREMENT_PG_TOOL_DIR;
@@ -96,7 +96,7 @@ try{
  const trgStart=orgDDL.indexOf('CREATE TRIGGER trg_sync_dispatch_eligibility');
  await c.query(orgDDL.slice(trgStart,orgDDL.indexOf(';',trgStart)+1));
  // Exact live claim definition and canonical document-review receiver.
- await c.query(JSON.parse(readFileSync('supabase/docs/HOSPITAL_CREATE_LIVE_CATALOG_CLAIM.json','utf8')).definition);
+ await c.query(JSON.parse(readFileSync(process.env.RETIREMENT_PG_CLAIM_DONOR||'supabase/docs/HOSPITAL_CREATE_LIVE_CATALOG_CLAIM.json','utf8')).definition);
  const reviewStart=core.indexOf('CREATE OR REPLACE FUNCTION public.review_organization_verification_document(');
  const reviewMarker=core.slice(reviewStart).match(/AS\s+(\$function\$|\$\$)/i);
  const reviewEnd=core.indexOf(reviewMarker[1],reviewStart+reviewMarker.index+reviewMarker[0].length);
@@ -111,10 +111,31 @@ try{
  const canonicalRuntime=process.argv.includes('--canonical');
  if(canonicalRuntime){
    const pillar=readFileSync('supabase/migrations/20260219010000_core_rpcs.sql','utf8');
-   const suffix=pillar.slice(pillar.indexOf('-- BEGIN HOSPITAL C/D LIFECYCLE CONTRACT (2026-12-26)'));
+   const start=pillar.indexOf('-- BEGIN HOSPITAL C/D LIFECYCLE CONTRACT (2026-12-26)');
+   const endMarker='-- END HOSPITAL C/D LIFECYCLE CONTRACT (2026-12-26)';
+   const end=pillar.indexOf(endMarker,start);
+   assert(start>=0&&end>start);
+   // Scope this replay to the complete C/D contract, avoiding unrelated later
+   // pillars/overlays that require additional Supabase extensions and fixtures.
+   const suffix=pillar.slice(start,process.argv.includes('--retirement-only')?end+endMarker.length:undefined);
    assert(!suffix.includes('HOSPITAL_JOINT_CATALOG_CHANGED'));
    await c.query(suffix);
  }else await c.query(readFileSync('supabase/docs/hospital-cd-release/20261226061000_hospital_cd_guarded_phase1.sql','utf8'));
+ if(process.env.RETIREMENT_PG_CATALOG_OUT){
+  const report={};
+  const queries={
+   functions: "select p.oid::regprocedure::text signature, pg_get_functiondef(p.oid) definition, pg_get_userbyid(p.proowner) owner, p.proacl::text acl from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public' and p.prokind='f' order by 1",
+   triggers:"select t.tgrelid::regclass::text relation,t.tgname name,t.tgenabled enabled,pg_get_triggerdef(t.oid) definition from pg_trigger t join pg_class r on r.oid=t.tgrelid join pg_namespace n on n.oid=r.relnamespace where n.nspname='public' and not t.tgisinternal order by 1,2",
+   policies:"select * from pg_policies where schemaname='public' order by tablename,policyname",
+   relations:"select c.relname name,c.relkind kind,pg_get_userbyid(c.relowner) owner,c.relacl::text acl,c.relrowsecurity,c.relforcerowsecurity from pg_class c join pg_namespace n on c.relnamespace=n.oid where n.nspname='public' order by 1,2",
+   attributes:"select a.attrelid::regclass::text relation,a.attname name,format_type(a.atttypid,a.atttypmod) type,a.attnotnull required,a.attacl::text acl,pg_get_expr(d.adbin,d.adrelid) default_value from pg_attribute a join pg_class c on c.oid=a.attrelid join pg_namespace n on n.oid=c.relnamespace left join pg_attrdef d on d.adrelid=a.attrelid and d.adnum=a.attnum where n.nspname='public' and a.attnum>0 and not a.attisdropped order by 1,2",
+   constraints:"select c.conrelid::regclass::text relation,c.conname name,pg_get_constraintdef(c.oid) definition,c.convalidated validated from pg_constraint c join pg_namespace n on n.oid=c.connamespace where n.nspname='public' order by 1,2",
+   indexes:"select schemaname,tablename,indexname,indexdef from pg_indexes where schemaname='public' order by tablename,indexname"
+  };
+  for(const [key,sql] of Object.entries(queries))report[key]=(await c.query(sql)).rows;
+  writeFileSync(process.env.RETIREMENT_PG_CATALOG_OUT,JSON.stringify(report,null,2));
+  console.log('CATALOG SNAPSHOT',Object.fromEntries(Object.entries(report).map(([key,rows])=>[key,rows.length])));
+ }
  for(const r of ['anon','authenticated','service_role']){
   const grants=(await c.query("select has_function_privilege($1,'public.delete_hospital_by_admin(uuid)','EXECUTE') legacy,has_table_privilege($1,'public.admin_audit_log','TRUNCATE') truncate_audit,has_table_privilege($1,'public.hospitals','TRUNCATE') truncate_hospital",[r])).rows[0];
   assert.deepEqual(grants,{legacy:false,truncate_audit:false,truncate_hospital:false});
