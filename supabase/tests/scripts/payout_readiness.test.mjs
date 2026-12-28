@@ -16,10 +16,10 @@ function harness(opts={}) {
   const admin={from:()=>({select:()=>({eq:()=>({single:async()=>({data:{id:organizationId,stripe_account_id:opts.noAccount?null:'acct_connected'}})})})}),rpc:async name=>{calls.push(name);if(name==='reserve_organization_payout')return {data:{success:true,should_send:true,stripe_account_id:opts.changedAccount?'acct_changed':'acct_connected',status:'pending'}};return {data:{success:true,status:'pending'}}}};
   let handler;
   new Function('serve','isOptionsRequest','optionsResponse','jsonResponse','createStripeClient','requireAuthenticatedUser','createServiceClient','requireLivePayoutReadiness',stripTypeScriptTypes(source,{mode:'strip'}))(fn=>{handler=fn},()=>false,()=>{},(data,opts)=>({data,status:opts.status}),()=>stripe,async()=>({supabaseClient,user:{id:actorId}}),()=>admin,requireLivePayoutReadiness);
-  return {calls,run:(action)=>handler({json:async()=>({amount:10,organization_id:organizationId,request_id:requestId,...(action?{action}:{})})})};
+  return {calls,run:(action)=>handler({json:async()=>({amount:10,organization_id:organizationId,request_id:requestId,...(opts.expectedActor?{expected_actor_id:opts.expectedActor}:{}),...(action?{action}:{})})})};
 }
 test('readiness exact role and scope, no reserve/send',async()=>{const h=harness();const r=await h.run('readiness');assert.equal(r.data.ready,true);assert.equal(r.data.mode,'live');assert.equal(r.data.actorId,actorId);assert.equal(r.data.organizationId,organizationId);assert(!h.calls.includes('reserve_organization_payout'));});
-for(const opts of [{platformReady:false},{connectedReady:false},{platformLive:false},{connectedLive:false},{noAccount:true},{connectedId:'acct_wrong'},{providerFailure:true},{role:'provider'},{profileOrganization:'wrong'}]){
+for(const opts of [{platformReady:false},{connectedReady:false},{platformLive:false},{connectedLive:false},{noAccount:true},{connectedId:'acct_wrong'},{providerFailure:true},{role:'provider'},{profileOrganization:'wrong'},{expectedActor:'wrong'}]){
  test('fails before reservation: '+JSON.stringify(opts),async()=>{const h=harness(opts);const results=await Promise.all([h.run(),h.run()]);assert(results.every(r=>r.status===400));assert(!h.calls.includes('reserve_organization_payout'));assert(!h.calls.includes('send'));});
 }
 test('platform admin readiness denied before provider read',async()=>{const h=harness({role:'admin'});assert.equal((await h.run('readiness')).status,400);assert.equal(h.calls.length,0);});
