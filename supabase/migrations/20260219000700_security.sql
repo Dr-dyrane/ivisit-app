@@ -24,6 +24,14 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+CREATE OR REPLACE FUNCTION public.p_is_departed_staff()
+RETURNS BOOLEAN LANGUAGE SQL STABLE SECURITY DEFINER SET search_path = public
+AS $$
+    SELECT EXISTS (SELECT 1 FROM public.profiles WHERE id = auth.uid() AND staff_departed_at IS NOT NULL);
+$$;
+REVOKE ALL ON FUNCTION public.p_is_departed_staff() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.p_is_departed_staff() TO authenticated, service_role;
+
 CREATE OR REPLACE FUNCTION public.p_is_emergency_chat_participant(p_room_id UUID)
 RETURNS BOOLEAN
 LANGUAGE plpgsql
@@ -58,6 +66,14 @@ BEGIN
 
     IF v_actor_id IS NULL THEN
         RETURN FALSE;
+    END IF;
+
+    IF public.p_is_departed_staff() THEN
+        RETURN EXISTS (
+            SELECT 1 FROM public.emergency_chat_rooms room
+            JOIN public.emergency_requests request ON request.id = room.emergency_request_id
+            WHERE room.id = p_room_id AND request.user_id = v_actor_id
+        );
     END IF;
 
     IF EXISTS (
@@ -140,6 +156,14 @@ BEGIN
 
     IF NOT FOUND OR v_visit_id IS NULL THEN
         RETURN FALSE;
+    END IF;
+
+    IF public.p_is_departed_staff() THEN
+        RETURN EXISTS (
+            SELECT 1 FROM public.visits visit
+            WHERE visit.id = v_visit_id AND visit.user_id = v_actor_id
+              AND visit.care_mode = 'telemedicine_async'
+        );
     END IF;
 
     IF EXISTS (
@@ -244,10 +268,10 @@ AS $$
                       OR request.dispatch_organization_id = actor.organization_id
                   )
               )
-              OR visit_doctor.profile_id = auth.uid()
-              OR request_doctor.profile_id = auth.uid()
-              OR request.responder_id = auth.uid()
-              OR assignment.responder_id = auth.uid()
+              OR (visit_doctor.profile_id = auth.uid() AND NOT public.p_is_departed_staff())
+              OR (request_doctor.profile_id = auth.uid() AND NOT public.p_is_departed_staff())
+              OR (request.responder_id = auth.uid() AND NOT public.p_is_departed_staff())
+              OR (assignment.responder_id = auth.uid() AND NOT public.p_is_departed_staff())
           )
     );
 $$;
@@ -359,7 +383,7 @@ USING (
         FROM public.emergency_responder_assignments assignment
         WHERE assignment.id = emergency_requests.current_responder_assignment_id
           AND assignment.emergency_request_id = emergency_requests.id
-          AND assignment.responder_id = auth.uid()
+          AND assignment.responder_id = auth.uid() AND NOT public.p_is_departed_staff()
           AND assignment.status IN ('offered', 'accepted', 'arrived')
     )
 );
@@ -400,7 +424,7 @@ ON public.emergency_responder_assignments FOR SELECT
 TO authenticated
 USING (
     public.p_is_admin()
-    OR responder_id = auth.uid()
+    OR (responder_id = auth.uid() AND NOT public.p_is_departed_staff())
     OR EXISTS (
         SELECT 1
         FROM public.profiles actor
@@ -422,7 +446,7 @@ ON public.ambulance_staff_assignments FOR SELECT
 TO authenticated
 USING (
     public.p_is_admin()
-    OR responder_id = auth.uid()
+    OR (responder_id = auth.uid() AND NOT public.p_is_departed_staff())
     OR EXISTS (
         SELECT 1
         FROM public.profiles actor
@@ -462,7 +486,7 @@ CREATE POLICY "Onboarding evidence is readable in scope"
 ON public.organization_verification_documents FOR SELECT
 TO authenticated
 USING (
-    uploaded_by = auth.uid()
+    (uploaded_by = auth.uid() AND NOT public.p_is_departed_staff())
     OR organization_id = public.p_get_current_org_id()
     OR public.p_is_admin()
 );
@@ -472,7 +496,7 @@ CREATE POLICY "Facility claims are readable in scope"
 ON public.organization_facility_claims FOR SELECT
 TO authenticated
 USING (
-    submitted_by = auth.uid()
+    (submitted_by = auth.uid() AND NOT public.p_is_departed_staff())
     OR organization_id = public.p_get_current_org_id()
     OR public.p_is_admin()
 );
@@ -497,7 +521,7 @@ USING (
         WHERE er.id = emergency_status_transitions.emergency_request_id
           AND (
               er.user_id = auth.uid()
-              OR er.responder_id = auth.uid()
+              OR (er.responder_id = auth.uid() AND NOT public.p_is_departed_staff())
               OR h.organization_id = public.p_get_current_org_id()
               OR public.p_is_admin()
           )
@@ -648,7 +672,7 @@ USING (
         SELECT 1
         FROM public.ambulance_staff_assignments staffing
         WHERE staffing.ambulance_id = ambulances.id
-          AND staffing.responder_id = auth.uid()
+          AND staffing.responder_id = auth.uid() AND NOT public.p_is_departed_staff()
           AND staffing.status = 'active'
           AND staffing.starts_at <= NOW()
           AND (staffing.ends_at IS NULL OR staffing.ends_at > NOW())
@@ -1241,7 +1265,7 @@ USING (
         SELECT 1
         FROM public.doctors doctor
         WHERE doctor.id = doctor_schedules.doctor_id
-          AND doctor.profile_id = auth.uid()
+          AND doctor.profile_id = auth.uid() AND NOT public.p_is_departed_staff()
     )
 );
 

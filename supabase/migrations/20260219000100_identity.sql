@@ -43,6 +43,9 @@ CREATE TABLE IF NOT EXISTS public.profiles (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Scoped staff departure preserves the profile UUID and historical clinician linkage.
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS staff_departed_at TIMESTAMPTZ;
+
 -- 3. Preferences
 CREATE TABLE IF NOT EXISTS public.preferences (
     user_id UUID PRIMARY KEY REFERENCES public.profiles(id) ON DELETE CASCADE,

@@ -6312,7 +6312,7 @@ BEGIN
 
         IF NOT (
             v_actor_id = v_request.user_id
-            OR v_actor_id = v_request.responder_id
+            OR (v_actor_id = v_request.responder_id AND NOT public.p_is_departed_staff())
             OR v_actor_role = 'admin'
             OR (
                 v_actor_role IN ('org_admin', 'dispatcher', 'provider')
@@ -7369,7 +7369,7 @@ BEGIN
 
     IF NOT v_is_service_role
        AND v_actor_id IS DISTINCT FROM v_visit.user_id
-       AND v_actor_id IS DISTINCT FROM v_visit.doctor_profile_id THEN
+       AND (v_actor_id IS DISTINCT FROM v_visit.doctor_profile_id OR public.p_is_departed_staff()) THEN
         RAISE EXCEPTION 'Unauthorized: visit outside actor scope';
     END IF;
 
@@ -7829,7 +7829,8 @@ BEGIN
         AND v_actor_id IS NOT DISTINCT FROM v_visit.user_id;
     v_is_clinician := v_actor_id IS NOT NULL
         AND v_visit.doctor_profile_id IS NOT NULL
-        AND v_actor_id = v_visit.doctor_profile_id;
+        AND v_actor_id = v_visit.doctor_profile_id
+        AND NOT public.p_is_departed_staff();
     v_is_admin := v_is_service_role OR COALESCE(v_actor_role = 'admin', false);
     v_is_org_admin := COALESCE(
         v_actor_role = 'org_admin'
@@ -8287,7 +8288,7 @@ BEGIN
     IF NOT FOUND
        OR (
            v_actor_id IS DISTINCT FROM v_patient_id
-           AND v_actor_id IS DISTINCT FROM v_doctor_profile_id
+           AND (v_actor_id IS DISTINCT FROM v_doctor_profile_id OR public.p_is_departed_staff())
        ) THEN
         RAISE EXCEPTION 'Unauthorized: consult room outside actor scope';
     END IF;
@@ -8536,7 +8537,7 @@ BEGIN
     IF NOT FOUND
        OR (
            v_actor_id IS DISTINCT FROM v_patient_id
-           AND v_actor_id IS DISTINCT FROM v_doctor_profile_id
+           AND (v_actor_id IS DISTINCT FROM v_doctor_profile_id OR public.p_is_departed_staff())
        ) THEN
         RAISE EXCEPTION 'Unauthorized: consult room outside actor scope';
     END IF;
@@ -11690,3 +11691,188 @@ END $$;
 REVOKE ALL ON FUNCTION public.retire_ambulance(uuid,timestamptz) FROM PUBLIC,anon,authenticated,service_role;
 GRANT EXECUTE ON FUNCTION public.retire_ambulance(uuid,timestamptz) TO authenticated;
 -- END AMBULANCE_RETIREMENT_COMMAND
+
+-- BEGIN SCOPED STAFF DEPARTURE (source-only candidate)
+CREATE OR REPLACE FUNCTION public.depart_organization_staff(
+    p_target_profile_id UUID, p_expected_organization_id UUID, p_expected_updated_at TIMESTAMPTZ
+)
+RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+DECLARE
+    v_actor public.profiles%ROWTYPE;
+    v_target public.profiles%ROWTYPE;
+    v_doctor public.doctors%ROWTYPE;
+    v_at TIMESTAMPTZ := NOW();
+BEGIN
+    SELECT * INTO v_actor FROM public.profiles WHERE id = auth.uid() FOR UPDATE;
+    IF NOT FOUND OR COALESCE(v_actor.role,'') NOT IN ('admin','org_admin')
+       OR p_expected_organization_id IS NULL
+       OR (v_actor.role = 'org_admin' AND v_actor.organization_id IS DISTINCT FROM p_expected_organization_id)
+       OR p_target_profile_id = auth.uid() THEN
+        RAISE EXCEPTION 'STAFF_DEPARTURE_NOT_AUTHORIZED' USING ERRCODE = '42501';
+    END IF;
+    SELECT * INTO v_target FROM public.profiles WHERE id = p_target_profile_id FOR UPDATE;
+    IF NOT FOUND OR v_target.organization_id IS DISTINCT FROM p_expected_organization_id
+       OR COALESCE(v_target.role,'') NOT IN ('provider','dispatcher','viewer')
+       OR v_target.staff_departed_at IS NOT NULL THEN
+        RAISE EXCEPTION 'STAFF_DEPARTURE_NOT_AUTHORIZED' USING ERRCODE = '42501';
+    END IF;
+    IF p_expected_updated_at IS NULL OR v_target.updated_at IS DISTINCT FROM p_expected_updated_at THEN
+        RAISE EXCEPTION 'STAFF_DEPARTURE_REFRESH_REQUIRED';
+    END IF;
+    SELECT * INTO v_doctor FROM public.doctors WHERE profile_id = v_target.id FOR UPDATE;
+    IF v_doctor.hospital_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM public.hospitals WHERE id = v_doctor.hospital_id
+        AND organization_id = p_expected_organization_id
+    ) THEN
+        RAISE EXCEPTION 'STAFF_DEPARTURE_FACILITY_SCOPE_MISMATCH';
+    END IF;
+    IF v_target.assigned_ambulance_id IS NOT NULL
+       OR COALESCE(v_doctor.current_patients,0) > 0
+       OR EXISTS (SELECT 1 FROM public.ambulance_staff_assignments WHERE responder_id=v_target.id AND status='active')
+       OR EXISTS (SELECT 1 FROM public.emergency_responder_assignments WHERE responder_id=v_target.id AND status IN ('offered','accepted','arrived'))
+       OR EXISTS (SELECT 1 FROM public.emergency_requests
+                  WHERE (responder_id=v_target.id OR assigned_doctor_id=v_doctor.id)
+                    AND status NOT IN ('completed','cancelled'))
+       OR EXISTS (SELECT 1 FROM public.emergency_doctor_assignments WHERE doctor_id=v_doctor.id AND status IN ('assigned','accepted'))
+       OR EXISTS (SELECT 1 FROM public.visits WHERE doctor_id=v_doctor.id AND status IN ('upcoming','in_progress'))
+       OR EXISTS (SELECT 1 FROM public.doctor_schedules
+                  WHERE doctor_id=v_doctor.id AND is_available IS TRUE
+                    AND date >= CURRENT_DATE - 1) THEN
+        RAISE EXCEPTION 'STAFF_DEPARTURE_RESOLVE_ACTIVE_OBLIGATIONS';
+    END IF;
+
+    UPDATE public.profiles SET role='patient', provider_type=NULL,
+        organization_id=NULL, organization_name=NULL, assigned_ambulance_id=NULL,
+        staff_departed_at=v_at, updated_at=v_at WHERE id=v_target.id;
+    UPDATE public.doctors SET status='off_duty', is_available=false, is_on_call=false,
+        updated_at=v_at WHERE id=v_doctor.id;
+    INSERT INTO public.admin_audit_log(admin_id,action,details)
+    VALUES(v_actor.id,'staff_departure',jsonb_build_object(
+        'profile_id',v_target.id,'organization_id',p_expected_organization_id,
+        'doctor_id',v_doctor.id,'previous_role',v_target.role,
+        'previous_provider_type',v_target.provider_type,'previous_display_id',v_target.display_id,
+        'departed_at',v_at));
+    RETURN jsonb_build_object('success',true,'profile_id',v_target.id,'staff_departed_at',v_at);
+END;
+$$;
+REVOKE ALL ON FUNCTION public.depart_organization_staff(UUID, UUID, TIMESTAMPTZ) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.depart_organization_staff(UUID, UUID, TIMESTAMPTZ) TO authenticated;
+
+-- A departed identity may still edit ordinary personal account fields.
+CREATE OR REPLACE FUNCTION public.guard_departed_staff_profile()
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        IF OLD.staff_departed_at IS NOT NULL THEN
+            RAISE EXCEPTION 'STAFF_HISTORY_PRESERVATION_REQUIRED';
+        END IF;
+        RETURN OLD;
+    END IF;
+    IF OLD.staff_departed_at IS NOT NULL AND (
+        NEW.staff_departed_at IS DISTINCT FROM OLD.staff_departed_at
+        OR NEW.role IS DISTINCT FROM 'patient'
+        OR NEW.provider_type IS NOT NULL OR NEW.organization_id IS NOT NULL
+        OR NEW.assigned_ambulance_id IS NOT NULL
+    ) THEN
+        RAISE EXCEPTION 'STAFF_REHIRE_REQUIRES_APPROVED_CONTINUITY_WORKFLOW';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS guard_departed_staff_profile ON public.profiles;
+CREATE TRIGGER guard_departed_staff_profile BEFORE UPDATE OR DELETE ON public.profiles
+FOR EACH ROW EXECUTE FUNCTION public.guard_departed_staff_profile();
+
+CREATE OR REPLACE FUNCTION public.guard_departed_doctor()
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        IF EXISTS (SELECT 1 FROM public.profiles WHERE id=OLD.profile_id AND staff_departed_at IS NOT NULL) THEN
+            RAISE EXCEPTION 'STAFF_HISTORY_PRESERVATION_REQUIRED';
+        END IF;
+        RETURN OLD;
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.profiles WHERE id=NEW.profile_id AND staff_departed_at IS NOT NULL) THEN
+        IF TG_OP = 'INSERT' THEN
+            RAISE EXCEPTION 'STAFF_DEPARTED';
+        END IF;
+        IF NEW.hospital_id IS DISTINCT FROM OLD.hospital_id OR NEW.status IS DISTINCT FROM 'off_duty'
+            OR NEW.is_available IS DISTINCT FROM false OR NEW.is_on_call IS DISTINCT FROM false THEN
+            RAISE EXCEPTION 'STAFF_DEPARTED';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS guard_departed_doctor ON public.doctors;
+CREATE TRIGGER guard_departed_doctor BEFORE INSERT OR UPDATE OR DELETE ON public.doctors
+FOR EACH ROW EXECUTE FUNCTION public.guard_departed_doctor();
+
+-- Active assignment writers serialize with departure through existing identity
+-- rows. Terminal history remains writable by its original authorized lifecycle.
+CREATE OR REPLACE FUNCTION public.guard_departed_staff_assignment()
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+DECLARE
+    v_profile UUID;
+    v_doctor UUID;
+    v_departed TIMESTAMPTZ;
+
+BEGIN
+    CASE TG_TABLE_NAME
+    WHEN 'doctor_schedules' THEN
+        IF COALESCE(NEW.is_available,false) THEN v_doctor := NEW.doctor_id; END IF;
+    WHEN 'visits' THEN
+        IF NEW.status IN ('upcoming','in_progress') THEN v_doctor := NEW.doctor_id; END IF;
+    WHEN 'emergency_doctor_assignments' THEN
+        IF NEW.status IN ('assigned','accepted') THEN v_doctor := NEW.doctor_id; END IF;
+    WHEN 'emergency_requests' THEN
+        IF NEW.status NOT IN ('completed','cancelled') THEN
+            v_doctor := NEW.assigned_doctor_id;
+            v_profile := NEW.responder_id;
+        END IF;
+    WHEN 'emergency_responder_assignments' THEN
+        IF NEW.status IN ('offered','accepted','arrived') THEN v_profile := NEW.responder_id; END IF;
+    WHEN 'ambulance_staff_assignments' THEN
+        IF NEW.status='active' THEN v_profile := NEW.responder_id; END IF;
+    ELSE
+        RAISE EXCEPTION 'unexpected departure guard target';
+    END CASE;
+    IF v_doctor IS NOT NULL THEN
+        -- Same lock used by existing scheduled-care and emergency assignment authorities.
+        PERFORM 1 FROM public.doctors WHERE id=v_doctor FOR UPDATE;
+        IF EXISTS (SELECT 1 FROM public.doctors d JOIN public.profiles p ON p.id=d.profile_id
+                   WHERE d.id=v_doctor AND p.staff_departed_at IS NOT NULL) THEN
+            RAISE EXCEPTION 'STAFF_DEPARTED';
+        END IF;
+    END IF;
+    IF v_profile IS NOT NULL THEN
+        SELECT staff_departed_at INTO v_departed FROM public.profiles WHERE id=v_profile FOR UPDATE;
+        IF v_departed IS NOT NULL THEN RAISE EXCEPTION 'STAFF_DEPARTED'; END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS guard_departure_assignment ON public.doctor_schedules;
+CREATE TRIGGER guard_departure_assignment BEFORE INSERT OR UPDATE ON public.doctor_schedules
+FOR EACH ROW EXECUTE FUNCTION public.guard_departed_staff_assignment();
+DROP TRIGGER IF EXISTS guard_departure_assignment ON public.visits;
+CREATE TRIGGER guard_departure_assignment BEFORE INSERT OR UPDATE ON public.visits
+FOR EACH ROW EXECUTE FUNCTION public.guard_departed_staff_assignment();
+DROP TRIGGER IF EXISTS guard_departure_assignment ON public.emergency_doctor_assignments;
+CREATE TRIGGER guard_departure_assignment BEFORE INSERT OR UPDATE ON public.emergency_doctor_assignments
+FOR EACH ROW EXECUTE FUNCTION public.guard_departed_staff_assignment();
+DROP TRIGGER IF EXISTS guard_departure_assignment ON public.emergency_requests;
+CREATE TRIGGER guard_departure_assignment BEFORE INSERT OR UPDATE ON public.emergency_requests
+FOR EACH ROW EXECUTE FUNCTION public.guard_departed_staff_assignment();
+DROP TRIGGER IF EXISTS guard_departure_assignment ON public.emergency_responder_assignments;
+CREATE TRIGGER guard_departure_assignment BEFORE INSERT OR UPDATE ON public.emergency_responder_assignments
+FOR EACH ROW EXECUTE FUNCTION public.guard_departed_staff_assignment();
+DROP TRIGGER IF EXISTS guard_departure_assignment ON public.ambulance_staff_assignments;
+CREATE TRIGGER guard_departure_assignment BEFORE INSERT OR UPDATE ON public.ambulance_staff_assignments
+FOR EACH ROW EXECUTE FUNCTION public.guard_departed_staff_assignment();
+
+-- END SCOPED STAFF DEPARTURE
