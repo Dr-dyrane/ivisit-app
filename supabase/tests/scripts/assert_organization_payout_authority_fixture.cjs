@@ -1,0 +1,93 @@
+/** Disposable PostgreSQL/WASM fixture for organization payout reservations. No network or credentials. */
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const { PGlite } = require(process.env.IVISIT_PGLITE_PACKAGE || '@electric-sql/pglite');
+const finance = fs.readFileSync('supabase/migrations/20260219000400_finance.sql', 'utf8');
+const get = (name) => {
+  const start=finance.indexOf('CREATE OR REPLACE FUNCTION public.'+name+'(');
+  const end=finance.indexOf('SET search_path = public, pg_temp;',start)+'SET search_path = public, pg_temp;'.length;
+  assert(start>=0 && end>start);
+  return finance.slice(start,end);
+};
+(async()=>{
+ const db = new PGlite();
+ await db.exec(`
+ CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role;
+ CREATE SCHEMA auth; CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql AS $$ SELECT nullif(current_setting('fixture.actor', true),'')::uuid $$;
+ CREATE TABLE organizations(id uuid PRIMARY KEY, stripe_account_id text);
+ CREATE TABLE profiles(id uuid PRIMARY KEY, role text, organization_id uuid);
+ CREATE TABLE organization_wallets(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), organization_id uuid UNIQUE, balance numeric, currency text, updated_at timestamptz DEFAULT now());
+ CREATE TABLE ivisit_main_wallet(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), balance numeric, last_updated timestamptz DEFAULT now());
+ CREATE TABLE wallet_ledger(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), wallet_id uuid NOT NULL, amount numeric NOT NULL, transaction_type text NOT NULL, description text, reference_id uuid, external_reference text, idempotency_key text, metadata jsonb DEFAULT '{}', created_at timestamptz DEFAULT now());
+ CREATE UNIQUE INDEX idx_wallet_ledger_idempotency_key ON wallet_ledger(idempotency_key) WHERE idempotency_key IS NOT NULL;
+ `);
+ for (const n of ['reserve_organization_payout','apply_organization_payout_state','get_organization_payout_receipt','apply_stripe_payout_paid']) await db.exec(get(n));
+ const grants=finance.split('REVOKE ALL ON FUNCTION public.reserve_organization_payout')[1].split('-- Exact payout read')[0];
+ await db.exec('REVOKE ALL ON FUNCTION public.reserve_organization_payout'+grants);
+ await db.exec("REVOKE ALL ON FUNCTION public.get_organization_payout_receipt(UUID, UUID) FROM PUBLIC, anon; GRANT EXECUTE ON FUNCTION public.get_organization_payout_receipt(UUID, UUID) TO authenticated");
+
+ const [org,other,actor,outsider,patient]=Array.from({length:5},randomUUID);
+ await db.query("INSERT INTO organizations VALUES ($1,'acct_fixture'),($2,'acct_other')",[org,other]);
+ await db.query("INSERT INTO organization_wallets(organization_id,balance,currency) VALUES ($1,100,'USD'),($2,100,'USD')",[org,other]);
+ await db.query("INSERT INTO profiles VALUES ($1,'org_admin',$4),($2,'org_admin',$5),($3,'patient',NULL)",[actor,outsider,patient,org,other]);
+ const setActor=async(a)=>db.query("SELECT set_config('fixture.actor',$1,false)",[a]);
+ const read=async(id,o=org)=>(await db.query('SELECT get_organization_payout_receipt($1,$2) AS r',[o,id])).rows[0].r;
+ const role=async(r)=>db.query("SELECT set_config('request.jwt.claims',$1,false)",[JSON.stringify({role:r})]);
+ const reserve=async(id,amt=70,a=actor,o=org,c='USD')=>(await db.query('SELECT reserve_organization_payout($1,$2,$3,$4,$5) AS r',[a,o,id,amt,c])).rows[0].r;
+ const state=async(id,payout,amt=70,s='pending',account='acct_fixture',c='usd')=>(await db.query('SELECT apply_organization_payout_state($1,$2,$3,$4,$5,$6) AS r',[id,payout,account,amt,c,s])).rows[0].r;
+ const paid=async(id,payout,amt=70,account='acct_fixture')=>(await db.query('SELECT apply_stripe_payout_paid($1,$2,$3,$4) AS r',[payout,account,amt,JSON.stringify({currency:'usd',metadata:{ivisit_payout_request_id:id}})])).rows[0].r;
+ const balance=async()=>Number((await db.query('SELECT balance FROM organization_wallets WHERE organization_id=$1',[org])).rows[0].balance);
+ const acl=(await db.query("SELECT has_function_privilege('anon','reserve_organization_payout(uuid,uuid,uuid,numeric,text)','EXECUTE') AS anon, has_function_privilege('authenticated','reserve_organization_payout(uuid,uuid,uuid,numeric,text)','EXECUTE') AS user, has_function_privilege('service_role','reserve_organization_payout(uuid,uuid,uuid,numeric,text)','EXECUTE') AS service")).rows[0];
+ assert.deepEqual(acl,{anon:false,user:false,service:true});
+ await role('authenticated'); await assert.rejects(()=>reserve(randomUUID()),/Unauthorized/);
+ await role('service_role');
+ await assert.rejects(()=>reserve(randomUUID(),70,outsider),/Unauthorized payout scope/);
+ await assert.rejects(()=>reserve(randomUUID(),70,patient),/Unauthorized payout scope/);
+ for (const n of [0,-1,1.001,'NaN','Infinity',1000000]) await assert.rejects(()=>reserve(randomUUID(),n),/Invalid payout request/);
+ await assert.rejects(()=>reserve(randomUUID(),10,actor,org,'JPY'),/Invalid payout request/);
+ assert.equal(await balance(),100);
+ const first=randomUUID();
+ const r=await reserve(first);assert.equal(r.should_send,true);assert.equal(r.status,'pending');assert.equal(await balance(),30);
+ await setActor(actor);assert.equal((await read(first)).status,'pending');assert.equal((await read(randomUUID())).success,false);
+ assert.equal((await read(first)).reconciliation_required,true);
+ await assert.rejects(()=>read(first,other),/Unauthorized payout scope/);
+ await setActor(outsider);await assert.rejects(()=>read(first),/Unauthorized payout scope/);
+ await setActor(patient);await assert.rejects(()=>read(first),/Unauthorized payout scope/);
+ await setActor(actor);
+
+ const replay=await reserve(first); assert.equal(replay.ledger_id,r.ledger_id);assert.equal(await balance(),30);
+ await assert.rejects(()=>reserve(first,69),/identity conflict/);
+ await assert.rejects(()=>reserve(randomUUID(),31),/Insufficient wallet balance/);
+ await assert.rejects(()=>state(first,'po1',70,'paid','acct_other'),/identity mismatch/);
+ await assert.rejects(()=>state(first,'po1',70,'paid','acct_fixture','eur'),/identity mismatch/);
+ await assert.rejects(()=>state(first,'po1',69,'paid'),/identity mismatch/);
+ await state(first,'po1'); assert.equal((await reserve(first)).should_send,false);
+ assert.equal(await balance(),30);
+ await assert.rejects(()=>db.query('SELECT apply_stripe_payout_paid($1,$2,$3,$4)',['po1','acct_fixture',70,'{}']),/metadata missing/);
+ assert.equal(await balance(),30);
+ const receipt=await paid(first,'po1'); assert.equal(receipt.status,'paid');assert.equal(await balance(),30);
+ assert.equal((await paid(first,'po1')).already_processed,true);assert.equal(await balance(),30);
+ await assert.rejects(()=>state(first,'po2'),/identity mismatch/);
+ assert.equal((await state(first,'po1',70,'failed')).status,'failed');assert.equal(await balance(),100);
+ assert.equal((await state(first,'po1',70,'failed')).already_processed,true);assert.equal(await balance(),100);
+ assert.equal((await paid(first,'po1')).status,'failed');assert.equal(await balance(),100);
+ assert.equal((await reserve(first)).should_send,false);assert.equal((await read(first)).status,'failed');
+ const second=randomUUID();await reserve(second,40);assert.equal(await balance(),60);
+ // Webhook before response bind: exact reservation must still settle once.
+ await paid(second,'po3',40); assert.equal(await balance(),60);
+ assert.equal((await state(second,'po3',40)).status,'paid');
+ const third=randomUUID();await reserve(third,20);assert.equal(await balance(),40);
+ await state(third,'po4',20,'canceled');assert.equal(await balance(),60);
+ const fourth=randomUUID();await reserve(fourth,10);assert.equal(await balance(),50);
+ await db.exec("UPDATE wallet_ledger SET created_at=now()-interval '21 hours' WHERE external_reference IS NULL");
+ const ambiguous=await reserve(fourth,10);assert.equal(ambiguous.should_send,false);assert.equal(ambiguous.status,'pending');assert.equal(await balance(),50);
+ // Existing external automatic payout remains one debit and replay-safe.
+ let result=(await db.query('SELECT apply_stripe_payout_paid($1,$2,$3,$4) AS r',['legacy-po','acct_fixture',10,'{}'])).rows[0].r;
+ assert.equal(result.success,true);assert.equal(await balance(),40);
+ result=(await db.query('SELECT apply_stripe_payout_paid($1,$2,$3,$4) AS r',['legacy-po','acct_fixture',10,'{}'])).rows[0].r;
+ assert.equal(result.already_processed,true);assert.equal(await balance(),40);
+ assert.equal(Number((await db.query('SELECT sum(amount) total FROM wallet_ledger')).rows[0].total),-60);
+ await db.close();
+ console.log('PASS: organization payout scope, privilege, reserve, replay, receipt binding, webhook reversal, legacy settlement and ambiguous retry hold');
+})().catch(e=>{console.error(e);process.exitCode=1;});

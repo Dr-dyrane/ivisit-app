@@ -23,7 +23,7 @@ serve(async (req) => {
       throw new Error("Unauthorized: Only organization admins can request payouts");
     }
 
-    const { amount, currency = "usd", organization_id } = await req.json();
+    const { amount, currency = "usd", organization_id, request_id } = await req.json();
 
     if (profile.role === "org_admin") {
       if (!organization_id || profile.organization_id !== organization_id) {
@@ -31,39 +31,96 @@ serve(async (req) => {
       }
     }
 
-    if (!amount) {
-      throw new Error("Missing required field: amount");
+    const numericAmount = Number(amount);
+    const amountInCents = Math.round(numericAmount * 100);
+    if (typeof amount !== "number" || !Number.isFinite(numericAmount) ||
+        numericAmount <= 0 || !Number.isSafeInteger(amountInCents) ||
+        Math.abs(numericAmount * 100 - amountInCents) > 0.000001) {
+      throw new Error("Invalid payout amount");
+    }
+    if (typeof currency !== "string" || currency.toLowerCase() !== "usd") {
+      throw new Error("Unsupported payout currency");
     }
 
     const supabaseAdmin = createServiceClient();
-    let stripeAccountId = null;
-
-    if (organization_id) {
-      const { data: organization, error: orgError } = await supabaseAdmin
-        .from("organizations")
-        .select("stripe_account_id")
-        .eq("id", organization_id)
-        .single();
-
-      if (orgError || !organization || !organization.stripe_account_id) {
-        throw new Error("Organization Stripe account not found");
-      }
-      stripeAccountId = organization.stripe_account_id;
-    }
-
     const stripe = createStripeClient();
-    const amountInCents = Math.round(Number(amount) * 100);
-    const payoutOptions: Record<string, unknown> = {
-      amount: amountInCents,
-      currency,
-    };
-    const stripeHeaderOptions: Record<string, unknown> = {};
-    if (stripeAccountId) {
-      stripeHeaderOptions.stripeAccount = stripeAccountId;
+    let stripeAccountId: string | null = null;
+    // Existing platform-admin standalone payout is intentionally not broadened here.
+    // Organization payouts must establish durable wallet authority before Stripe.
+    if (organization_id) {
+      if (typeof request_id !== "string" ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(request_id)) {
+        throw new Error("A stable payout request ID is required");
+      }
+      const normalizedRequestId = request_id.toLowerCase();
+      const { data: reservation, error: reserveError } = await supabaseAdmin.rpc(
+        "reserve_organization_payout", {
+          p_actor_id: user.id,
+          p_organization_id: organization_id,
+          p_request_id: normalizedRequestId,
+          p_amount: amountInCents / 100,
+          p_currency: currency.toUpperCase(),
+        },
+      );
+      if (reserveError || reservation?.success !== true) {
+        throw new Error(reserveError?.message || "Payout reservation failed");
+      }
+      stripeAccountId = reservation.stripe_account_id;
+      if (!stripeAccountId) throw new Error("Reserved payout account unavailable");
+      if (!reservation.should_send) {
+        return jsonResponse({
+          success: true,
+          requestId: normalizedRequestId,
+          payoutId: reservation.payout_id,
+          status: reservation.status,
+          reconciliationRequired: reservation.status === "pending" && !reservation.payout_id,
+        }, { status: 200 });
+      }
+
+      // Once reserved, any ambiguous provider/transport failure remains pending. Never release
+      // funds on an API timeout or invent a newer request ID to bypass provider idempotency.
+      try {
+        const payout = await stripe.payouts.create({
+          amount: amountInCents,
+          currency: currency.toLowerCase(),
+          metadata: { ivisit_payout_request_id: normalizedRequestId },
+        }, {
+          stripeAccount: stripeAccountId,
+          idempotencyKey: "ivisit:organization-payout:" + normalizedRequestId,
+        });
+        const { data: receipt, error: receiptError } = await supabaseAdmin.rpc(
+          "apply_organization_payout_state", {
+            p_request_id: normalizedRequestId,
+            p_payout_id: payout.id,
+            p_stripe_account_id: stripeAccountId,
+            p_amount: payout.amount / 100,
+            p_currency: payout.currency,
+            // Bank completion/reversal is authoritative only after a signed event.
+            p_state: "pending",
+          },
+        );
+        if (receiptError || receipt?.success !== true) {
+          throw new Error(receiptError?.message || "Could not bind payout receipt");
+        }
+        return jsonResponse({
+          success: true, requestId: normalizedRequestId,
+          payoutId: payout.id, status: receipt.status,
+        }, { status: 200 });
+      } catch (error) {
+        // Return a truthful accepted-but-unconfirmed state. Reconcile with the same ID;
+        // a subsequent request is not a substitute for resolving this reservation.
+        console.error("Organization payout pending reconciliation:", normalizedRequestId);
+        return jsonResponse({
+          success: true, requestId: normalizedRequestId,
+          payoutId: null, status: "pending", reconciliationRequired: true,
+        }, { status: 202 });
+      }
     }
 
-    const payout = await stripe.payouts.create(payoutOptions, stripeHeaderOptions);
-
+    const payout = await stripe.payouts.create({
+      amount: amountInCents,
+      currency: currency.toLowerCase(),
+    });
     console.log(`Payout created for ${stripeAccountId || "Platform"}: ${amount} ${currency}`);
 
     return jsonResponse(

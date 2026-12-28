@@ -599,13 +599,15 @@ export const paymentService = {
   /**
    * Request payout for an organization
    */
-  async requestPayout(organizationId, amount, currency = 'USD') {
+  async requestPayout(organizationId, amount, currency = 'USD', requestId = null) {
+    if (organizationId && !requestId) throw new Error('A stable payout request ID is required');
     try {
       const { data, error } = await supabase.functions.invoke('create-payout', {
         body: {
-          amount,
+          amount: Number(amount),
           currency,
-          organization_id: organizationId
+          organization_id: organizationId,
+          request_id: requestId
         }
       });
 

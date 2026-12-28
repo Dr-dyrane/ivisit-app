@@ -3722,6 +3722,10 @@ export type Database = {
         Args: { c: string; hid: string; q: number; release?: boolean }
         Returns: undefined
       }
+      apply_organization_payout_state: {
+        Args: { p_request_id: string; p_payout_id: string; p_stripe_account_id: string; p_amount: number; p_currency: string; p_state: string }
+        Returns: Json
+      }
       apply_stripe_payout_paid: {
         Args: {
           p_amount: number
@@ -3729,6 +3733,14 @@ export type Database = {
           p_provider_response?: Json
           p_stripe_account_id: string
         }
+        Returns: Json
+      }
+      get_organization_payout_receipt: {
+        Args: { p_organization_id: string; p_request_id: string }
+        Returns: Json
+      }
+      reserve_organization_payout: {
+        Args: { p_actor_id: string; p_organization_id: string; p_request_id: string; p_amount: number; p_currency: string }
         Returns: Json
       }
       approve_cash_payment: {

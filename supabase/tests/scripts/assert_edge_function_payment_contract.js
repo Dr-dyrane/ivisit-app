@@ -515,6 +515,29 @@ rejectText(
   'payout replay safety regressed to direct wallet mutation',
 );
 
+// Original Console payout receiver: server authority must precede the provider request.
+const payoutReceiver = read('supabase/functions/payments/create-payout/index.ts');
+requireOrder(
+  payoutReceiver, 'supabase/functions/payments/create-payout/index.ts',
+  ['"reserve_organization_payout"', 'if (!reservation.should_send)', 'stripe.payouts.create({', 'idempotencyKey: "ivisit:organization-payout:" + normalizedRequestId', '"apply_organization_payout_state"'],
+  'payout must claim a durable wallet reservation before using provider idempotency and binding its receipt',
+);
+requireText(
+  stripeWebhook, STRIPE_WEBHOOK_FILE,
+  'assertRpcSuccess("apply_organization_payout_state", releaseResult, releaseError)',
+  'failed/canceled reserved payouts must be released exactly once by the canonical owner',
+);
+requireText(
+  financeMigration, FINANCE_MIGRATION_FILE,
+  'WHERE w.organization_id = p_organization_id FOR UPDATE',
+  'payout balance sufficiency must be checked with the wallet lock',
+);
+requireText(
+  financeMigration, FINANCE_MIGRATION_FILE,
+  "'should_send', v_existing.transaction_type = 'payout_pending' AND v_existing.external_reference IS NULL AND v_existing.created_at > NOW() - INTERVAL '20 hours'",
+  'ambiguous payout retries may not outlive the provider idempotency safety window',
+);
+
 if (failures.length > 0) {
   console.error('[edge-payment-contract] FAIL');
   for (const failure of failures) {

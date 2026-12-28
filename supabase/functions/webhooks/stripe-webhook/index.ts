@@ -403,9 +403,25 @@ serve(async (req) => {
                 break;
             }
 
-            case "payout.failed": {
+            case "payout.failed":
+            case "payout.canceled": {
                 const payout = event.data.object as Stripe.Payout;
-                console.error(`Payout failed: ${payout.id}`);
+                const requestId = payout.metadata?.ivisit_payout_request_id;
+                if (requestId) {
+                    const { data: releaseResult, error: releaseError } = await serviceClient.rpc(
+                        "apply_organization_payout_state", {
+                            p_request_id: requestId,
+                            p_payout_id: payout.id,
+                            p_stripe_account_id: event.account ?? null,
+                            p_amount: payout.amount / 100,
+                            p_currency: payout.currency,
+                            p_state: event.type === "payout.failed" ? "failed" : "canceled",
+                        },
+                    );
+                    assertRpcSuccess("apply_organization_payout_state", releaseResult, releaseError);
+                } else {
+                    console.error(`Legacy payout terminal error: ${payout.id}`);
+                }
                 break;
             }
 
