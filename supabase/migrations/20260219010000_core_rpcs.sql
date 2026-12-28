@@ -6031,6 +6031,22 @@ DECLARE
     v_service_type TEXT;
     v_current_status TEXT;
 BEGIN
+    IF NOT v_is_service_role THEN
+        IF v_actor_id IS NULL THEN
+            RAISE EXCEPTION 'Unauthorized';
+        END IF;
+
+        SELECT role, organization_id
+        INTO v_actor_role, v_actor_org_id
+        FROM public.profiles
+        WHERE id = v_actor_id;
+
+        IF v_actor_role IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
+            RAISE EXCEPTION 'Unauthorized: insufficient role for bed discharge';
+        END IF;
+
+    END IF;
+
     IF request_uuid IS NULL OR BTRIM(request_uuid) = '' THEN
         RETURN FALSE;
     END IF;
@@ -6056,29 +6072,16 @@ BEGIN
         RETURN FALSE;
     END IF;
 
-    v_current_status := public.canonicalize_emergency_status(v_current_status, v_current_status);
-    IF v_current_status = 'completed' THEN
-        RETURN TRUE;
-    END IF;
-
     IF NOT v_is_service_role THEN
-        IF v_actor_id IS NULL THEN
-            RAISE EXCEPTION 'Unauthorized';
-        END IF;
-
-        SELECT role, organization_id
-        INTO v_actor_role, v_actor_org_id
-        FROM public.profiles
-        WHERE id = v_actor_id;
-
-        IF v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
-            RAISE EXCEPTION 'Unauthorized: insufficient role for bed discharge';
-        END IF;
-
         IF v_actor_role IN ('org_admin', 'dispatcher')
            AND (v_actor_org_id IS NULL OR v_actor_org_id IS DISTINCT FROM v_request_org_id) THEN
             RAISE EXCEPTION 'Unauthorized: request outside actor organization';
         END IF;
+    END IF;
+
+    v_current_status := public.canonicalize_emergency_status(v_current_status, v_current_status);
+    IF v_current_status = 'completed' THEN
+        RETURN TRUE;
     END IF;
 
     IF NOT public.is_valid_emergency_status_transition(v_current_status, 'completed') THEN
@@ -6109,7 +6112,7 @@ BEGIN
 
     RETURN FOUND;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
 CREATE OR REPLACE FUNCTION public.cancel_bed_reservation(request_uuid TEXT)
 RETURNS BOOLEAN AS $$
@@ -6124,6 +6127,22 @@ DECLARE
     v_service_type TEXT;
     v_current_status TEXT;
 BEGIN
+    IF NOT v_is_service_role THEN
+        IF v_actor_id IS NULL THEN
+            RAISE EXCEPTION 'Unauthorized';
+        END IF;
+
+        SELECT role, organization_id
+        INTO v_actor_role, v_actor_org_id
+        FROM public.profiles
+        WHERE id = v_actor_id;
+
+        IF v_actor_role IS NULL OR v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
+            RAISE EXCEPTION 'Unauthorized: insufficient role for bed cancel';
+        END IF;
+
+    END IF;
+
     IF request_uuid IS NULL OR BTRIM(request_uuid) = '' THEN
         RETURN FALSE;
     END IF;
@@ -6149,6 +6168,13 @@ BEGIN
         RETURN FALSE;
     END IF;
 
+    IF NOT v_is_service_role THEN
+        IF v_actor_role IN ('org_admin', 'dispatcher')
+           AND (v_actor_org_id IS NULL OR v_actor_org_id IS DISTINCT FROM v_request_org_id) THEN
+            RAISE EXCEPTION 'Unauthorized: request outside actor organization';
+        END IF;
+    END IF;
+
     v_current_status := public.canonicalize_emergency_status(v_current_status, v_current_status);
     IF v_current_status = 'cancelled' THEN
         RETURN TRUE;
@@ -6156,26 +6182,6 @@ BEGIN
 
     IF v_current_status = 'completed' THEN
         RAISE EXCEPTION 'Cannot cancel completed bed reservation';
-    END IF;
-
-    IF NOT v_is_service_role THEN
-        IF v_actor_id IS NULL THEN
-            RAISE EXCEPTION 'Unauthorized';
-        END IF;
-
-        SELECT role, organization_id
-        INTO v_actor_role, v_actor_org_id
-        FROM public.profiles
-        WHERE id = v_actor_id;
-
-        IF v_actor_role NOT IN ('admin', 'org_admin', 'dispatcher') THEN
-            RAISE EXCEPTION 'Unauthorized: insufficient role for bed cancel';
-        END IF;
-
-        IF v_actor_role IN ('org_admin', 'dispatcher')
-           AND (v_actor_org_id IS NULL OR v_actor_org_id IS DISTINCT FROM v_request_org_id) THEN
-            RAISE EXCEPTION 'Unauthorized: request outside actor organization';
-        END IF;
     END IF;
 
     IF NOT public.is_valid_emergency_status_transition(v_current_status, 'cancelled') THEN
@@ -6206,7 +6212,7 @@ BEGIN
 
     RETURN FOUND;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
 -- Legacy trip aliases remain for deployed clients, but lifecycle authority is
 -- delegated to the canonical responder/console commands above.
