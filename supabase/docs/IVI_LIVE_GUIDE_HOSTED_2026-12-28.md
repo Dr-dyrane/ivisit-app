@@ -1,0 +1,9 @@
+# Ivi guide-only hosted verification — 2026-12-28
+
+App main remains 2d7f0571. This isolated review branch reuses the existing ivi-intent receiver. No SQL, new schema, patient frontend or live workflow changes.
+
+- Public code-only transport; model schema guide or unsupported; raw question field rejected.
+- Real session validation uses profiles.role and the canonical profiles.staff_departed_at guard, not a nonexistent is_active profile field. All live activation remains explicitly disabled; the isolated test gate required allowlisted synthetic actors and an expiry, independently of the future release gate.
+- Hosted receiver: disabled default 403, missing token 401, unlisted valid viewer 401, listed patient role 401, foreign origin 403, raw question field 400. An authenticated synthetic viewer received actual OpenAI guide results for facility creation and map tracking. Previously issued token denied after the fixture's staff departure marker changed. Ten source tests passed.
+- All temporary IVI_LIVE_GUIDE_* test settings were removed. Two fixture accounts deleted. The staff history guard correctly prevented deleting or resetting the third synthetic departed account; it was quarantined, switched to patient role, banned from authentication, no organization, provider type or assignment. Exact fixture manifest retained privately for a future explicitly reviewed cleanup. No guard was disabled and no actual user was touched. For future hosted authority tests use a reversible synthetic role change; prove the irreversible departure marker with disposable transactional fixtures.
+- Both the hosted receiver and production Console flag remain disabled for general live language. No raw operator/patient data reached OpenAI. A release still requires clinical privacy, rate-limit, actual browser-role integration and approval gates. Broad action execution remains outside guide-only mode.
