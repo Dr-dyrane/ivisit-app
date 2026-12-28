@@ -236,8 +236,20 @@ rejectText(
 requireText(
   stripeWebhook,
   STRIPE_WEBHOOK_FILE,
-  'assertRpcSuccess(\n                        "complete_card_payment"',
+  'assertRpcSuccess("complete_card_payment", finalizeResult, finalizeError)',
   'complete_card_payment failures are not promoted to webhook delivery failures',
+);
+requireText(
+  stripeWebhook,
+  STRIPE_WEBHOOK_FILE,
+  'if (result.state !== "refunded" && result.state !== "settled") { throw new Error("Card-bed reconciliation remains pending"); }',
+  'card-bed reconciliation must fail delivery until settled or refunded',
+);
+requireText(
+  stripeWebhook,
+  STRIPE_WEBHOOK_FILE,
+  'assertRpcSuccess("complete_card_payment", result, settlementError)',
+  'a stale failure followed by successful retry must still check settlement receipt',
 );
 requireText(
   stripeWebhook,
