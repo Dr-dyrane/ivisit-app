@@ -1,0 +1,22 @@
+{
+  "hash": "93645eb57678a7c8838ae6296c46e1c71856d1e4829fb4c33b1552021ac676a2",
+  "before": {
+    "auth": 0,
+    "orgs": 0,
+    "storage": 0,
+    "evidence": 0,
+    "profiles": 0,
+    "hospitals": 0,
+    "receiver_hash": "eb91a64f7a6bc0fbfbee4ceb94fbe15c"
+  },
+  "after": {
+    "auth": 0,
+    "orgs": 0,
+    "storage": 0,
+    "evidence": 0,
+    "profiles": 0,
+    "hospitals": 0,
+    "receiver_hash": "eb91a64f7a6bc0fbfbee4ceb94fbe15c"
+  },
+  "result": "PASS"
+}

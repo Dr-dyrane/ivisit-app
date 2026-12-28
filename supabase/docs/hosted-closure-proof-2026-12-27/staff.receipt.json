@@ -1,0 +1,22 @@
+{
+  "hash": "c1aeb136ecbc5a551a7cc5ad76ce8cf18d16193630eb69c4743502b2e0d527d3",
+  "before": {
+    "auth": 0,
+    "orgs": 0,
+    "column": false,
+    "visits": 0,
+    "doctors": 0,
+    "profiles": 0,
+    "receiver": false
+  },
+  "after": {
+    "auth": 0,
+    "orgs": 0,
+    "column": false,
+    "visits": 0,
+    "doctors": 0,
+    "profiles": 0,
+    "receiver": false
+  },
+  "result": "PASS"
+}

@@ -1,0 +1,153 @@
+{
+  "column": false,
+  "triggers": [
+    {
+      "name": "handle_note_updated_at",
+      "table": "public.notifications",
+      "enabled": "O",
+      "function": "handle_updated_at"
+    },
+    {
+      "name": "stamp_notification_display_id",
+      "table": "public.notifications",
+      "enabled": "O",
+      "function": "stamp_entity_display_id"
+    },
+    {
+      "name": "stamp_ntf_display_id",
+      "table": "public.notifications",
+      "enabled": "O",
+      "function": "stamp_entity_display_id"
+    },
+    {
+      "name": "zz_retirement_fence",
+      "table": "public.organization_verification_documents",
+      "enabled": "O",
+      "function": "_retirement_fence_direct_affiliation"
+    },
+    {
+      "name": "zzz_retirement_indirect_fence",
+      "table": "public.organization_verification_documents",
+      "enabled": "O",
+      "function": "_retirement_indirect_fence"
+    },
+    {
+      "name": "handle_org_wallet_updated_at",
+      "table": "public.organization_wallets",
+      "enabled": "O",
+      "function": "handle_updated_at"
+    },
+    {
+      "name": "stamp_org_wallet_display_id",
+      "table": "public.organization_wallets",
+      "enabled": "O",
+      "function": "stamp_entity_display_id"
+    },
+    {
+      "name": "handle_org_updated_at",
+      "table": "public.organizations",
+      "enabled": "O",
+      "function": "handle_updated_at"
+    },
+    {
+      "name": "on_org_created",
+      "table": "public.organizations",
+      "enabled": "O",
+      "function": "handle_new_organization"
+    },
+    {
+      "name": "stamp_org_display_id",
+      "table": "public.organizations",
+      "enabled": "O",
+      "function": "stamp_entity_display_id"
+    },
+    {
+      "name": "on_profile_data_presence_onboarding",
+      "table": "public.profiles",
+      "enabled": "O",
+      "function": "recalculate_onboarding_status"
+    },
+    {
+      "name": "on_profile_sync_doctor_record",
+      "table": "public.profiles",
+      "enabled": "O",
+      "function": "sync_doctor_record_from_profile"
+    },
+    {
+      "name": "on_profile_updated",
+      "table": "public.profiles",
+      "enabled": "O",
+      "function": "log_profile_updates"
+    },
+    {
+      "name": "stamp_profile_display_id",
+      "table": "public.profiles",
+      "enabled": "O",
+      "function": "stamp_entity_display_id"
+    },
+    {
+      "name": "zz_guard_retired_ambulance_profile_link",
+      "table": "public.profiles",
+      "enabled": "O",
+      "function": "guard_retired_ambulance_profile_link"
+    },
+    {
+      "name": "guard_support_ticket_owner_authority",
+      "table": "public.support_tickets",
+      "enabled": "O",
+      "function": "guard_support_ticket_owner_authority"
+    },
+    {
+      "name": "handle_ticket_updated_at",
+      "table": "public.support_tickets",
+      "enabled": "O",
+      "function": "handle_updated_at"
+    },
+    {
+      "name": "on_auth_user_created",
+      "table": "auth.users",
+      "enabled": "O",
+      "function": "handle_new_user"
+    },
+    {
+      "name": "zzz_retirement_indirect_fence",
+      "table": "public.wallet_ledger",
+      "enabled": "O",
+      "function": "_retirement_indirect_fence"
+    }
+  ],
+  "functions": [
+    {
+      "md5": "adb0158e2732f7bd237d69e1f6c9860d",
+      "anon": false,
+      "args": "p_payout_id text, p_stripe_account_id text, p_amount numeric, p_provider_response jsonb",
+      "auth": false,
+      "name": "apply_stripe_payout_paid",
+      "service": true
+    },
+    {
+      "md5": "ed4fbcec3985ccec4760e58318ce68e5",
+      "anon": false,
+      "args": "p_event_key text, p_recipient_user_id uuid, p_type text, p_title text, p_message text, p_priority text, p_action_type text, p_target_id uuid, p_action_data jsonb, p_metadata jsonb, p_icon text, p_color text",
+      "auth": false,
+      "name": "emit_canonical_notification",
+      "service": true
+    },
+    {
+      "md5": "6201cb97b99fbd6caccc5b42ba593756",
+      "anon": false,
+      "args": "",
+      "auth": false,
+      "name": "guard_support_ticket_owner_authority",
+      "service": true
+    },
+    {
+      "md5": "eb91a64f7a6bc0fbfbee4ceb94fbe15c",
+      "anon": false,
+      "args": "p_payload jsonb",
+      "auth": true,
+      "name": "provision_console_organization",
+      "service": true
+    }
+  ]
+}

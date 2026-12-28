@@ -1,0 +1,22 @@
+{
+  "hash": "afb20dbae285189f1f9926bcd881a80dc0098164933fa6f7ea0f353de39487b8",
+  "before": {
+    "auth": 0,
+    "orgs": 0,
+    "ledger": 0,
+    "reserve": false,
+    "wallets": 0,
+    "profiles": 0,
+    "paid_hash": "adb0158e2732f7bd237d69e1f6c9860d"
+  },
+  "after": {
+    "auth": 0,
+    "orgs": 0,
+    "ledger": 0,
+    "reserve": false,
+    "wallets": 0,
+    "profiles": 0,
+    "paid_hash": "adb0158e2732f7bd237d69e1f6c9860d"
+  },
+  "result": "PASS"
+}

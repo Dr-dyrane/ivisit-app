@@ -1,0 +1,20 @@
+{
+  "hash": "c5e6a27f57ef1930158c3ef707ee9ac08749be1959b6d47104579abcadacc782",
+  "before": {
+    "auth": 0,
+    "tickets": 0,
+    "trigger": false,
+    "producer": false,
+    "profiles": 0,
+    "notifications": 0
+  },
+  "after": {
+    "auth": 0,
+    "tickets": 0,
+    "trigger": false,
+    "producer": false,
+    "profiles": 0,
+    "notifications": 0
+  },
+  "result": "PASS"
+}
