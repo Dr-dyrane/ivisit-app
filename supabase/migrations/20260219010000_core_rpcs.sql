@@ -9296,7 +9296,7 @@ BEGIN
         FROM storage.objects object
         WHERE object.bucket_id = 'documents'
           AND object.name = v_document_path
-        LIMIT 1;
+        LIMIT 1 FOR SHARE;
 
         IF NOT FOUND OR v_size_text !~ '^[0-9]+$' THEN
             RAISE EXCEPTION 'DOCUMENT_NOT_FOUND';
@@ -10987,7 +10987,7 @@ BEGIN
       OR lower(storage.extension(v_path)) NOT IN ('pdf','jpg','jpeg','png')
     THEN RAISE EXCEPTION 'DOCUMENT_METADATA_INVALID'; END IF;
     SELECT lower(o.metadata->>'mimetype'),o.metadata->>'size' INTO v_mime,v_size_text
-      FROM storage.objects o WHERE o.bucket_id='documents' AND o.name=v_path;
+      FROM storage.objects o WHERE o.bucket_id='documents' AND o.name=v_path FOR SHARE;
     IF NOT FOUND OR v_mime IS NULL OR v_mime NOT IN ('application/pdf','image/jpeg','image/png')
       OR v_size_text IS NULL OR v_size_text !~ '^[0-9]{1,8}$'
       OR v_size_text::bigint NOT BETWEEN 1 AND 10485760 THEN RAISE EXCEPTION 'DOCUMENT_FILE_INVALID'; END IF;

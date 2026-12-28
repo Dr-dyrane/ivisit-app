@@ -1151,6 +1151,31 @@ USING (
     )
 );
 
+-- A DELETE statement can start before an attachment commits. Recheck with a
+-- fresh snapshot after taking the same object lock as the attachment RPC.
+-- Keep the check in the application-owned policy rather than altering Storage tables.
+CREATE OR REPLACE FUNCTION public.can_remove_unsubmitted_onboarding_evidence(p_path text)
+RETURNS boolean
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog
+AS $$
+BEGIN
+    IF auth.uid() IS NULL OR (storage.foldername(p_path))[1] IS DISTINCT FROM 'onboarding'
+       OR (storage.foldername(p_path))[2] IS DISTINCT FROM auth.uid()::text
+       OR current_setting('transaction_isolation') <> 'read committed' THEN
+        RETURN false;
+    END IF;
+    PERFORM 1 FROM storage.objects
+      WHERE bucket_id = 'documents' AND name = p_path FOR UPDATE;
+    IF NOT FOUND THEN RETURN false; END IF;
+    RETURN NOT EXISTS (
+        SELECT 1 FROM public.organization_verification_documents
+        WHERE storage_path = p_path
+    );
+END;
+$$;
+REVOKE ALL ON FUNCTION public.can_remove_unsubmitted_onboarding_evidence(text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.can_remove_unsubmitted_onboarding_evidence(text) TO authenticated;
+
 DROP POLICY IF EXISTS "Users remove unsubmitted onboarding evidence" ON storage.objects;
 CREATE POLICY "Users remove unsubmitted onboarding evidence"
 ON storage.objects FOR DELETE
@@ -1164,6 +1189,7 @@ USING (
         FROM public.organization_verification_documents evidence
         WHERE evidence.storage_path = storage.objects.name
     )
+    AND public.can_remove_unsubmitted_onboarding_evidence(name)
 );
 -- END CONSOLE_ONBOARDING_STORAGE_POLICIES
 

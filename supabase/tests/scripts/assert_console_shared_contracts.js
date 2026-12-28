@@ -178,6 +178,8 @@ function run() {
       "(storage.foldername(name))[2] = auth.uid()::TEXT",
       'CREATE POLICY "Users read own onboarding evidence"',
       'CREATE POLICY "Users remove unsubmitted onboarding evidence"',
+      'AND public.can_remove_unsubmitted_onboarding_evidence(name)',
+      "WHERE bucket_id = 'documents' AND name = p_path FOR UPDATE;",
     ]),
     files.security
   );
