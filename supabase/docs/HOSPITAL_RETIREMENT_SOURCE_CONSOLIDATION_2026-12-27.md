@@ -2,7 +2,7 @@
 
 ## Scope and rationale
 
-Founder-approved closure item 8. This is source-only housekeeping of the original Hospital C/D block in `20260219010000_core_rpcs.sql`, not a change to the retirement contract. See `supabase/CONTRIBUTING.md` and the retirement kernel history (`2192633e`, `6e769c26`). Superseded approval and indirect-fence definitions are removed; the final bodies are unchanged. The four final blocker receiver layers (`base`, `indirect`, `normalized`, and the outer receiver) retain distinct identities, original bodies and grants. They are declared using their eventual names rather than introduced then renamed. The indirect trigger installation remains unchanged and is performed after the final fence definition. The legacy deny-replacement chronology for `delete_hospital_by_admin` stays intact. Historical proposals are retained.
+Founder-approved closure item 8. This is source-only housekeeping of the original Hospital C/D block in `20260219010000_core_rpcs.sql`, not a change to the retirement contract. See `supabase/docs/CONTRIBUTING.md` and the retirement kernel history (`2192633e`, `6e769c26`). Superseded approval and indirect-fence definitions are removed; the final bodies are unchanged. The four final blocker receiver layers (`base`, `indirect`, `normalized`, and the outer receiver) retain distinct identities, original bodies and grants. They are declared using their eventual names rather than introduced then renamed. The indirect trigger installation remains unchanged and is performed after the final fence definition. The legacy deny-replacement chronology for `delete_hospital_by_admin` stays intact. Historical proposals are retained.
 
 ## Native clean replay receipt
 
