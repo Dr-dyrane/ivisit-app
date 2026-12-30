@@ -1068,6 +1068,48 @@ GRANT SELECT ON TABLE public.access_requests TO authenticated;
 REVOKE ALL ON TABLE public.document_invites FROM PUBLIC, anon, authenticated;
 -- END DATA_ROOM_ACCESS_RLS
 
+-- BEGIN SUPPORT_GUIDE_SECURITY
+CREATE POLICY "Read current organization guides" ON public.support_guide_media
+FOR SELECT TO authenticated USING (
+    state = 'published' AND published_at <= statement_timestamp() AND statement_timestamp() < expires_at
+    AND EXISTS (
+        SELECT 1 FROM public.profiles p
+        JOIN public.organizations o ON o.id = p.organization_id
+        WHERE p.id = (SELECT auth.uid()) AND p.role = support_guide_media.audience_role
+          AND p.staff_departed_at IS NULL AND o.is_active IS TRUE
+          AND (support_guide_media.audience_scope = 'all_active_organizations'
+               OR o.id = support_guide_media.organization_id)
+    )
+);
+
+-- Fail on a pre-existing bucket rather than adopting its objects or permissions.
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES ('support-guides', 'support-guides', false, 26214400,
+        ARRAY['video/mp4', 'text/vtt', 'image/jpeg']);
+
+CREATE POLICY "Download exact published guide assets" ON storage.objects
+FOR SELECT TO authenticated USING (
+    bucket_id = 'support-guides'
+    AND (
+        storage.operation() IN ('storage.object.get_authenticated', 'object.get_authenticated')
+        OR (
+            storage.operation() IN ('object.get_authenticated_info', 'storage.object.get_authenticated_info')
+            AND current_setting('request.method', true) = 'GET'
+            AND current_setting('request.path', true) = '/object/info/' || bucket_id || '/' || name
+        )
+    )
+    AND EXISTS (
+        SELECT 1 FROM public.support_guide_media g
+        WHERE storage.objects.name IN (g.video_path, g.captions_path, g.poster_path, g.thumbnail_path)
+    )
+);
+
+-- Initially held. No learner SELECT, listing, upload or other object policy.
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES ('support-onboarding-public', 'support-onboarding-public', false, 26214400,
+        ARRAY['video/mp4', 'text/vtt', 'image/jpeg']);
+-- END SUPPORT_GUIDE_SECURITY
+
 -- Shared Storage canon. Public profile media is readable by URL, while writes
 -- stay inside the authenticated owner's UUID folder. Onboarding evidence uses
 -- the private documents bucket and the narrower policies below.

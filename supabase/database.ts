@@ -3022,6 +3022,78 @@ export type Database = {
         }
         Relationships: []
       }
+      support_guide_media: {
+        Row: {
+          audience_role: string
+          audience_scope: string
+          captions_path: string | null
+          duration_ms: number
+          expires_at: string
+          id: string
+          organization_id: string | null
+          poster_path: string | null
+          published_at: string
+          state: string
+          surface: string
+          thumbnail_path: string | null
+          title: string
+          topic: string
+          version: string
+          video_filename: string
+          video_path: string | null
+          video_sha256: string
+        }
+        ComputedFields: never
+        Insert: {
+          audience_role?: string
+          audience_scope?: string
+          captions_path?: never
+          duration_ms: number
+          expires_at: string
+          id: string
+          organization_id?: string | null
+          poster_path?: never
+          published_at?: string
+          state?: string
+          surface: string
+          thumbnail_path?: never
+          title: string
+          topic: string
+          version: string
+          video_filename: string
+          video_path?: never
+          video_sha256: string
+        }
+        Update: {
+          audience_role?: string
+          audience_scope?: string
+          captions_path?: never
+          duration_ms?: number
+          expires_at?: string
+          id?: string
+          organization_id?: string | null
+          poster_path?: never
+          published_at?: string
+          state?: string
+          surface?: string
+          thumbnail_path?: never
+          title?: string
+          topic?: string
+          version?: string
+          video_filename?: string
+          video_path?: never
+          video_sha256?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "support_guide_media_organization_id_fkey"
+            columns: ["organization_id"]
+            isOneToOne: false
+            referencedRelation: "organizations"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       support_tickets: {
         Row: {
           assigned_to: string | null

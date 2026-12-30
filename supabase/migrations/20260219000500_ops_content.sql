@@ -425,6 +425,44 @@ FOR EACH ROW WHEN (OLD.status IS DISTINCT FROM NEW.status)
 EXECUTE FUNCTION public.notify_support_ticket_status_change();
 -- END SUPPORT_TICKET_STATUS_NOTIFICATION
 
+-- BEGIN SUPPORT_GUIDE_CONTENT
+-- One row per immutable release. No client authoring or public FAQ dependency.
+CREATE TABLE public.support_guide_media (
+    id text NOT NULL,
+    surface text NOT NULL CHECK (surface IN ('console', 'app')),
+    topic text NOT NULL CHECK (topic ~ '^[a-z0-9]+(-[a-z0-9]+)*$' AND length(topic) <= 80),
+    version text NOT NULL CHECK (version ~ '^[a-f0-9]{16,64}$'),
+    PRIMARY KEY (id, version),
+    CHECK (id = surface || '-' || topic),
+    title text NOT NULL CHECK (length(btrim(title)) BETWEEN 1 AND 160),
+    duration_ms integer NOT NULL CHECK (duration_ms > 0),
+    video_sha256 text NOT NULL CHECK (video_sha256 ~ '^[0-9a-f]{64}$'),
+    video_filename text NOT NULL CHECK (video_filename ~ '^[A-Za-z0-9_-]{1,128}[.]mp4$'),
+    video_path text GENERATED ALWAYS AS (surface || '/' || topic || '/' || version || '/' || video_filename) STORED,
+    captions_path text GENERATED ALWAYS AS (surface || '/' || topic || '/' || version || '/captions.en.vtt') STORED,
+    poster_path text GENERATED ALWAYS AS (surface || '/' || topic || '/' || version || '/poster.jpg') STORED,
+    thumbnail_path text GENERATED ALWAYS AS (surface || '/' || topic || '/' || version || '/thumbnail.jpg') STORED,
+    audience_role text NOT NULL DEFAULT 'org_admin',
+    CONSTRAINT support_guide_media_episode_role_check CHECK (
+        (audience_role = 'org_admin' AND id <> 'console-ambulance-dispatch')
+        OR (audience_role = 'dispatcher' AND id = 'console-ambulance-dispatch')
+    ),
+    audience_scope text NOT NULL DEFAULT 'organization'
+        CHECK (audience_scope IN ('organization', 'all_active_organizations')),
+    organization_id uuid REFERENCES public.organizations(id) ON DELETE CASCADE,
+    CHECK ((audience_scope = 'organization') = (organization_id IS NOT NULL)),
+    state text NOT NULL DEFAULT 'held' CHECK (state IN ('held', 'published')),
+    published_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL CHECK (isfinite(expires_at) AND expires_at > published_at)
+);
+-- Hold the previous release and publish the next in one transaction.
+CREATE UNIQUE INDEX support_guide_one_published ON public.support_guide_media (id) WHERE state = 'published';
+ALTER TABLE public.support_guide_media ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.support_guide_media FROM PUBLIC, anon, authenticated, service_role;
+GRANT SELECT ON public.support_guide_media TO authenticated;
+GRANT SELECT, INSERT, UPDATE (state, published_at, expires_at) ON public.support_guide_media TO service_role;
+-- END SUPPORT_GUIDE_CONTENT
+
 CREATE TABLE IF NOT EXISTS public.support_faqs (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     question TEXT NOT NULL,
