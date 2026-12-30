@@ -1144,6 +1144,44 @@ FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.check_patient_cash_eligibility(TEXT, UUID, TEXT, NUMERIC)
 TO authenticated, service_role;
 
+-- Typed bed cash preflight. Keep legacy transport callers and private finance data intact.
+CREATE OR REPLACE FUNCTION public.check_patient_cash_eligibility(
+    p_hospital_id UUID, p_bed_type TEXT, p_expected_total NUMERIC
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public, auth
+AS $bed_cash$
+DECLARE
+    category TEXT;
+    amount NUMERIC;
+    rate NUMERIC;
+    funds NUMERIC;
+BEGIN
+    IF auth.uid() IS NULL AND COALESCE(auth.role(), '') <> 'service_role' THEN
+        RAISE EXCEPTION 'Unauthorized';
+    END IF;
+    IF p_hospital_id IS NULL OR NULLIF(BTRIM(p_bed_type), '') IS NULL
+       OR p_expected_total IS NULL OR p_expected_total <= 0 THEN RETURN FALSE; END IF;
+
+    SELECT COALESCE(NULLIF(o.ivisit_fee_percentage, 0), 2.5), COALESCE(w.balance, 0)
+    INTO rate, funds FROM public.hospitals h
+    JOIN public.organizations o ON o.id = h.organization_id AND o.is_active
+    LEFT JOIN public.organization_wallets w ON w.organization_id = o.id
+    WHERE h.id = p_hospital_id AND h.verified;
+    IF NOT FOUND THEN RETURN FALSE; END IF;
+
+    category := public.resolve_bed_request_category(p_bed_type, NULL);
+    amount := (public.resolve_bed_category_quote(p_hospital_id, category)->>'total_cost')::numeric;
+    IF amount IS NULL OR amount <> p_expected_total THEN RETURN FALSE; END IF;
+    RETURN funds >= ROUND(amount * (rate / 100.0), 2);
+EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM = 'ROOM_PRICE_UNAVAILABLE' THEN RETURN FALSE; END IF;
+    RAISE;
+END;
+$bed_cash$;
+REVOKE ALL ON FUNCTION public.check_patient_cash_eligibility(UUID, TEXT, NUMERIC) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.check_patient_cash_eligibility(UUID, TEXT, NUMERIC) TO authenticated, service_role;
+
 -- 🛠️ ATOMIC: Create Emergency with Integrated Payment (Fluid v4)
 CREATE OR REPLACE FUNCTION public.create_emergency_v4(p_user_id uuid, p_request_data jsonb, p_payment_data jsonb DEFAULT NULL::jsonb)
  RETURNS jsonb

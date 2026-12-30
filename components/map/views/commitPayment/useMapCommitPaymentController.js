@@ -337,12 +337,14 @@ export function useMapCommitPaymentController({
           is_default: false,
         };
 
-        let cashEligible = true;
+        let cashEligible = demoCashOnly || !isBedFlow;
         if (!demoCashOnly && hospital?.id && checkoutTotal > 0) {
           try {
             cashEligible = await paymentService.checkCashEligibility({
               hospitalId: hospital.id,
               serviceType: isBedFlow ? "bed" : "ambulance",
+              bedType: room?.room_type || room?.title || null,
+              expectedTotal: checkoutTotal,
               ambulanceType:
                 transport?.tierKey ||
                 transport?.service_type ||
@@ -429,6 +431,8 @@ export function useMapCommitPaymentController({
       cardScope,
       hospital?.id,
       isBedFlow,
+      room?.room_type,
+      room?.title,
       transport?.tierKey,
       transport?.service_type,
       transport?.serviceType,
@@ -760,6 +764,19 @@ export function useMapCommitPaymentController({
               triageCheckin: payload?.triageDraft || null,
               triageSnapshot: payload?.triageSnapshot || null,
             });
+      if (isBedFlow && isCashSelected && !demoCashOnly && !pendingCanonicalRetry &&
+          !(await paymentService.checkCashEligibility({
+            hospitalId: initiatedRequest.hospitalId,
+            serviceType: "bed",
+            bedType: initiatedRequest.bedType,
+            expectedTotal: Number(totalCostValue),
+          }))) {
+        const reason = "Cash is unavailable for this room at the displayed price. Review the room or choose another payment method.";
+        setTransactionState(MAP_COMMIT_PAYMENT_TRANSACTION_STATES.FAILED, transactionRequestIds);
+        setErrorMessage(reason);
+        showToast(reason, "error");
+        return;
+      }
       const initiationResult = pendingCanonicalRetry
         ? pendingCanonicalRetry.initiationResult
         : await handleRequestInitiated(initiatedRequest);
@@ -855,13 +872,32 @@ export function useMapCommitPaymentController({
       // runs the same tracking handoff grammar as the demo cash auto-approval
       // recovery below: handleRequestComplete -> invalidateActiveTrip ->
       // DISPATCHED -> success toast -> onConfirm.
-      const watchPendingSettlement = (settlementRequestId) => {
+      const watchPendingSettlement = (settlementRequestId, cashWindow = 0) => {
         void paymentService
           .waitForEmergencyPaymentSettlement(settlementRequestId, {
             timeoutMs: 60000,
-            pollIntervalMs: 2000,
+            pollIntervalMs: cashWindow > 1 ? 5000 : 2000,
           })
           .then(async (lateSettlement) => {
+            // A dispatcher can still be waiting for a fresh driver location.
+            // Extend only the cash status read. Never resubmit a request or payment.
+            if (cashWindow > 1) {
+              // Realtime can promote this exact request and clear pending before the poll returns.
+              const trips = useEmergencyTripStore.getState();
+              const current = trips.pendingApproval ||
+                (isBedFlow ? trips.activeBedBooking : trips.activeAmbulanceTrip);
+              const currentId = current?.id || current?._realId || current?.requestId;
+              if (!isMountedRef.current || !awaitingApprovalRef.current || currentId !== settlementRequestId) return;
+            }
+            if (cashWindow && lateSettlement?.code === "SETTLEMENT_TIMEOUT") {
+              if (!isMountedRef.current || !awaitingApprovalRef.current) return;
+              if (cashWindow < 3) {
+                watchPendingSettlement(settlementRequestId, cashWindow + 1);
+              } else {
+                showToast("Approval is taking longer. Reopen the app to check this request before trying again.", "info");
+              }
+              return;
+            }
             if (!lateSettlement?.success) {
               if (lateSettlement?.code === "PAYMENT_DECLINED") {
                 setTransactionState(
@@ -1058,7 +1094,7 @@ export function useMapCommitPaymentController({
           // Real cash approval is completed by the organization in Console. Keep
           // this mounted handoff watching canonical payment/request truth so the
           // patient enters tracking without needing to reload the map.
-          watchPendingSettlement(approvalRequestId);
+          watchPendingSettlement(approvalRequestId, 1);
         }
         return;
       }

@@ -1160,6 +1160,8 @@ export const paymentService = {
   async checkCashEligibility({
     hospitalId,
     serviceType,
+    bedType = null,
+    expectedTotal = null,
     ambulanceType = null,
     distanceKm = 0,
   } = {}) {
@@ -1169,9 +1171,15 @@ export const paymentService = {
         return false;
       }
 
+      const bed = serviceType === 'bed';
+      if (bed && (!bedType?.trim() || !Number.isFinite(expectedTotal) || expectedTotal <= 0)) return false;
       const { data, error } = await supabase.rpc(
         'check_patient_cash_eligibility',
-        {
+        bed ? {
+          p_hospital_id: hospitalId,
+          p_bed_type: bedType,
+          p_expected_total: expectedTotal,
+        } : {
           p_service_type: serviceType,
           p_hospital_id: hospitalId,
           p_ambulance_type: ambulanceType,
