@@ -35,6 +35,7 @@ const PaymentMethodSelector = ({
   simulatePayments = false,
   preferCashFirst = false,
   demoCashOnly = false,
+  cardsReady = true,
   showAddButton = true,
   isManagementMode = false,
   refreshTrigger,
@@ -70,6 +71,7 @@ const PaymentMethodSelector = ({
     simulatePayments,
     preferCashFirst,
     demoCashOnly,
+    cardsReady,
   ]);
 
   const loadPaymentMethods = async () => {
@@ -123,9 +125,10 @@ const PaymentMethodSelector = ({
         }
       }
 
+      const cards = cardsReady ? methods : [];
       const finalMethods = preferCashFirst
-        ? [cashMethod, walletMethod, ...methods]
-        : [walletMethod, cashMethod, ...methods];
+        ? [cashMethod, walletMethod, ...cards]
+        : [walletMethod, cashMethod, ...cards];
       setPaymentMethods(finalMethods);
 
       if (finalMethods.length > 0) {
@@ -152,7 +155,8 @@ const PaymentMethodSelector = ({
           (enoughBalance ? walletMethod : dbDefault) || // Automation
           finalMethods[0];
 
-        if (defaultMethod && (!selectedMethod || selectedMethod.id !== defaultMethod.id)) {
+        // For a blocked card recipient the parent already chose from eligible alternatives.
+        if (cardsReady && defaultMethod && (!selectedMethod || selectedMethod.id !== defaultMethod.id)) {
           onMethodSelect(defaultMethod, { source: "auto" });
         }
       }
@@ -381,9 +385,14 @@ const PaymentMethodSelector = ({
 
   const methodItems = (
     <>
-      {paymentMethods.map(renderPaymentMethod)}
+      {!cardsReady && !demoCashOnly && (
+        <Text accessibilityLiveRegion="polite" style={{ color: isDarkMode ? '#ddd' : '#414141', marginBottom: 12 }}>
+          Card payment is unavailable at this hospital.{isCashEligible && !checkingCash && cost?.totalCost > 0 ? ' Cash requires provider approval.' : ''}
+        </Text>
+      )}
+      {paymentMethods.filter(method => cardsReady || method.is_cash || method.is_wallet).map(renderPaymentMethod)}
 
-      {showAddButton && !(simulatePayments && demoCashOnly) && (
+      {cardsReady && showAddButton && !(simulatePayments && demoCashOnly) && (
         <TouchableOpacity
           activeOpacity={0.7}
           style={[styles.addCard, { backgroundColor: isDarkMode ? "rgba(255,255,255,0.04)" : "rgba(0,0,0,0.03)" }]}
@@ -416,7 +425,7 @@ const PaymentMethodSelector = ({
       )}
 
       <Modal
-        visible={showAddModal}
+        visible={cardsReady && showAddModal}
         transparent
         animationType="fade"
         onRequestClose={() => setShowAddModal(false)}

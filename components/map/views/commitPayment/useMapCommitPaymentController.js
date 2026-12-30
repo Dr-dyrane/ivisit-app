@@ -166,6 +166,10 @@ export function useMapCommitPaymentController({
   // PULLBACK NOTE: PT-D (violation 3) — selectedPaymentMethodRef assigned inline; useEffect sync removed
   const selectedPaymentMethodRef = useRef(null);
   selectedPaymentMethodRef.current = selectedPaymentMethod;
+  const cardOrgId = hospital?.organization_id || hospital?.organizationId;
+  const cardScope = JSON.stringify([user?.id, hospital?.id, cardOrgId]);
+  const [readyCardScope, setReadyCardScope] = useState(null);
+  const cardsReady = !!user?.id && readyCardScope === cardScope;
   const paymentMethodsRefreshRef = useRef(0);
   // PULLBACK NOTE: PT-B — totalCostValueRef breaks the refreshPaymentMethodSnapshot → totalCostValue
   // closure dep chain that caused 2–4 reload churn (defect PT-1, class 2.13).
@@ -289,6 +293,7 @@ export function useMapCommitPaymentController({
     async ({ preferredMethod = null } = {}) => {
       const refreshId = paymentMethodsRefreshRef.current + 1;
       paymentMethodsRefreshRef.current = refreshId;
+      setReadyCardScope(null);
       setIsRefreshingPaymentMethods(true);
       setPaymentMethodsSnapshotReady(false);
 
@@ -300,10 +305,11 @@ export function useMapCommitPaymentController({
           return;
         }
 
-        const [methods, wallet, cachedDefault] = await Promise.all([
+        const [methods, wallet, cachedDefault, allowCards] = await Promise.all([
           paymentService.getPaymentMethods(),
           paymentService.getWalletBalance(),
           database.read(StorageKeys.DEFAULT_PAYMENT_METHOD),
+          demoCashOnly ? false : paymentService.checkCardEligibility(hospital?.id),
         ]);
         if (paymentMethodsRefreshRef.current !== refreshId) return;
 
@@ -354,6 +360,8 @@ export function useMapCommitPaymentController({
         }
         if (paymentMethodsRefreshRef.current !== refreshId) return;
 
+        setReadyCardScope(allowCards ? cardScope : null);
+
         const finalMethods = demoCashOnly
           ? [
               cashMethod,
@@ -366,7 +374,7 @@ export function useMapCommitPaymentController({
               ...(Array.isArray(methods) ? methods : []),
             ];
         const availableMethods = finalMethods.filter((method) => {
-          if (!method) return false;
+          if (!method || (!method.is_wallet && !method.is_cash && !allowCards)) return false;
           if (demoCashOnly && !method.is_cash) return false;
           if (method.is_wallet && checkoutTotal > 0) {
             return walletBalance >= checkoutTotal;
@@ -418,6 +426,7 @@ export function useMapCommitPaymentController({
       // OLD: demoCashOnly, hospital?.id, hospital?.organizationId, hospital?.organization_id, totalCostValue, user?.id
       // NEW: totalCostValue removed — ref is always current, no stale closure, no churn
       demoCashOnly,
+      cardScope,
       hospital?.id,
       isBedFlow,
       transport?.tierKey,
@@ -602,9 +611,10 @@ export function useMapCommitPaymentController({
     // PULLBACK NOTE: PT-B — removed refreshPaymentMethodSnapshot call on method select (defect PT-8)
     // OLD: setPaymentMethodsSnapshotReady(false); void refreshPaymentMethodSnapshot({ preferredMethod: method });
     // NEW: set state only — wallet/cash eligibility already evaluated in loaded snapshot; no refetch needed
+    if (method && !method.is_wallet && !method.is_cash && !cardsReady) return;
     setSelectedPaymentMethod(method);
     setErrorMessage("");
-  }, []);
+  }, [cardsReady]);
 
   const isIdleState = isCommitPaymentIdleState(submissionState);
   const canDismissStatusState = isCommitPaymentDismissibleState(
@@ -701,6 +711,16 @@ export function useMapCommitPaymentController({
     );
 
     try {
+      if (isCardSelected && (!cardsReady ||
+          !await paymentService.checkCardEligibility(hospital?.id))) {
+        setReadyCardScope(null);
+        setSelectedPaymentMethod(null);
+        setTransactionState(MAP_COMMIT_PAYMENT_TRANSACTION_STATES.FAILED, transactionRequestIds);
+        const reason = "Card payment is unavailable here. Choose another available method.";
+        setErrorMessage(reason);
+        showToast(reason, "error");
+        return;
+      }
       let chargeOrganizationId = null;
       if (isCardSelected || isWalletSelected) {
         chargeOrganizationId = await paymentService.resolveChargeOrganizationId(
@@ -1307,6 +1327,7 @@ export function useMapCommitPaymentController({
     clearCommitFlow,
     currentLocation,
     demoCashOnly,
+    cardsReady,
     handleRequestComplete,
     handleRequestInitiated,
     hospital,
@@ -1337,7 +1358,8 @@ export function useMapCommitPaymentController({
   return {
     user,
     demoCashOnly,
-    selectedPaymentMethod,
+    cardsReady,
+    selectedPaymentMethod: cardsReady || selectedPaymentMethod?.is_wallet || selectedPaymentMethod?.is_cash ? selectedPaymentMethod : null,
     totalCostValue,
     totalCostLabel,
     costQuote,

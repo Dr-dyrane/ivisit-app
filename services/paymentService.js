@@ -465,6 +465,19 @@ export const paymentService = {
     }
   },
 
+  async checkCardEligibility(hospitalId) {
+    if (!hospitalId) return false;
+    try {
+      const { data, error } = await supabase.functions.invoke('create-payment-intent', {
+        timeout: 5000,
+        body: { action: 'check_card_eligibility', hospital_id: hospitalId },
+      });
+      return !error && data?.eligible === true;
+    } catch {
+      return false;
+    }
+  },
+
   async createEmergencyCardPaymentIntent(emergencyRequestId, organizationId, cost, paymentMethod) {
     try {
       if (!emergencyRequestId) {

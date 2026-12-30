@@ -177,6 +177,7 @@ export default function MapCommitPaymentStageBase({
 
 	const {
 		user,
+		cardsReady,
 		demoCashOnly,
 		selectedPaymentMethod,
 		totalCostLabel,
@@ -496,6 +497,7 @@ export default function MapCommitPaymentStageBase({
 								transport,
 							)}
 							simulatePayments={demoCashOnly}
+							cardsReady={cardsReady}
 							demoCashOnly={demoCashOnly}
 							refreshTrigger={paymentMethodsRefreshKey}
 						/>

@@ -1,3 +1,4 @@
+import { readyCardDestination } from "../../_shared/payments/cardRecipient.ts";
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { jsonResponse, optionsResponse } from "../../_shared/http/cors.ts";
 import { isOptionsRequest } from "../../_shared/http/request.ts";
@@ -17,7 +18,7 @@ serve(async (req) => {
   }
 
   try {
-    const { user } = await requireAuthenticatedUser(req);
+    const { user, supabaseClient } = await requireAuthenticatedUser(req);
     const body = await req.json();
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       throw new Error("Invalid payment request body");
@@ -39,24 +40,27 @@ serve(async (req) => {
     const supabaseAdmin = createServiceClient();
     const stripe = createStripeClient();
 
+    if (body.action === "check_card_eligibility") {
+      if (typeof body.hospital_id !== "string" || !body.hospital_id) return jsonResponse({ eligible: false });
+      // Visibility is checked under the requesting user's RLS first.
+      const { data: visible, error } = await supabaseClient.from("hospitals")
+        .select("organization_id").eq("id", body.hospital_id).maybeSingle();
+      const eligible = !error && !!visible?.organization_id &&
+        !!await readyCardDestination(supabaseAdmin, stripe, body.hospital_id, visible.organization_id);
+      return jsonResponse({ eligible });
+    }
+
     const context = await loadEmergencyPaymentContext(
       supabaseAdmin,
       user.id,
       body.emergency_request_id,
     );
-    const { data: organization, error: organizationError } = await supabaseAdmin
-      .from("organizations")
-      .select("id, stripe_account_id, ivisit_fee_percentage")
-      .eq("id", context.payment.organization_id)
-      .maybeSingle();
-
-    if (organizationError) {
-      throw new Error(
-        `Could not load payment organization: ${paymentErrorMessage(organizationError)}`,
-      );
-    }
-    if (!organization) {
-      throw new Error("Canonical payment organization not found");
+    const stripeAccountId = await readyCardDestination(
+      supabaseAdmin, stripe, context.request.hospital_id, context.payment.organization_id,
+    );
+    if (!stripeAccountId) {
+      return jsonResponse({ code: "card_recipient_unavailable",
+        error: "Card payment is unavailable for this hospital." }, { status: 409 });
     }
 
     const customerId = await ensurePatientCustomerId({
@@ -65,22 +69,12 @@ serve(async (req) => {
       userId: user.id,
       userEmail: user.email,
     });
-    const configuredFeePercentage = Number(organization.ivisit_fee_percentage);
-    const feePercentage = Number.isFinite(configuredFeePercentage) &&
-        configuredFeePercentage >= 0
-      ? configuredFeePercentage
-      : 2.5;
-    const stripeAccountId = typeof organization.stripe_account_id === "string" &&
-        organization.stripe_account_id.trim()
-      ? organization.stripe_account_id
-      : null;
     const paymentIntent = await getEmergencyPaymentIntent({
       supabaseAdmin,
       stripe,
       context,
       customerId,
       stripeAccountId,
-      feePercentage,
     });
 
     return jsonResponse(

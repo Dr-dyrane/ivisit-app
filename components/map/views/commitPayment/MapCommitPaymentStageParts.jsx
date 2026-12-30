@@ -411,6 +411,7 @@ export function MapCommitPaymentSelectorCard({
 	ambulanceType,
 	distanceKm,
 	simulatePayments,
+	cardsReady,
 	demoCashOnly,
 }) {
 	const paymentSummary = useMemo(
@@ -475,6 +476,7 @@ export function MapCommitPaymentSelectorCard({
 						distanceKm={distanceKm}
 						simulatePayments={simulatePayments}
 						preferCashFirst={simulatePayments}
+						cardsReady={cardsReady}
 						demoCashOnly={demoCashOnly}
 						scrollEnabled={false}
 						style={styles.embeddedPaymentMethods}

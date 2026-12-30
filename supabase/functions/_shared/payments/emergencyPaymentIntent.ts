@@ -306,20 +306,17 @@ export const getEmergencyPaymentIntent = async ({
   context,
   customerId,
   stripeAccountId,
-  feePercentage,
 }: {
   supabaseAdmin: SupabaseAdmin;
   stripe: Stripe;
   context: EmergencyPaymentContext;
   customerId: string;
-  stripeAccountId: string | null;
-  feePercentage: number;
+  stripeAccountId: string;
 }): Promise<Stripe.PaymentIntent> => {
   const { payment, request, amountInCents, currency } = context;
-  const canonicalFeeInCents = toCanonicalFeeCents(payment.ivisit_fee_amount);
-  const applicationFeeInCents = stripeAccountId
-    ? canonicalFeeInCents ?? Math.round((amountInCents * feePercentage) / 100)
-    : 0;
+  if (!stripeAccountId?.trim()) throw new Error("Missing connected recipient");
+  const applicationFeeInCents = toCanonicalFeeCents(payment.ivisit_fee_amount);
+  if (applicationFeeInCents === null) throw new Error("Missing canonical fee");
   if (applicationFeeInCents > amountInCents) {
     throw new Error("Canonical application fee exceeds the payment amount");
   }
