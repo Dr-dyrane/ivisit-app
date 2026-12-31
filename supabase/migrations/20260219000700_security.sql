@@ -1076,6 +1076,7 @@ FOR SELECT TO authenticated USING (
         SELECT 1 FROM public.profiles p
         JOIN public.organizations o ON o.id = p.organization_id
         WHERE p.id = (SELECT auth.uid()) AND p.role = support_guide_media.audience_role
+          AND (support_guide_media.id <> 'console-driver-mission' OR p.provider_type = 'driver')
           AND p.staff_departed_at IS NULL AND o.is_active IS TRUE
           AND (support_guide_media.audience_scope = 'all_active_organizations'
                OR o.id = support_guide_media.organization_id)

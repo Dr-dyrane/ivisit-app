@@ -444,8 +444,9 @@ CREATE TABLE public.support_guide_media (
     thumbnail_path text GENERATED ALWAYS AS (surface || '/' || topic || '/' || version || '/thumbnail.jpg') STORED,
     audience_role text NOT NULL DEFAULT 'org_admin',
     CONSTRAINT support_guide_media_episode_role_check CHECK (
-        (audience_role = 'org_admin' AND id <> 'console-ambulance-dispatch')
+        (audience_role = 'org_admin' AND id NOT IN ('console-ambulance-dispatch', 'console-driver-mission'))
         OR (audience_role = 'dispatcher' AND id = 'console-ambulance-dispatch')
+        OR (audience_role = 'provider' AND id = 'console-driver-mission')
     ),
     audience_scope text NOT NULL DEFAULT 'organization'
         CHECK (audience_scope IN ('organization', 'all_active_organizations')),
