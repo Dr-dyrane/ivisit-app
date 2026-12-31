@@ -7,6 +7,8 @@ last_updated: 2026-04-23
 
 # Web Maps Setup Guide
 ## Overview
+
+Map rendering and route calculation are separate: Google Maps renders the web map; Mapbox Directions calculates routes. A working map alone is not a routing test. See [Routing release configuration and recovery](ROUTING_RELEASE_CONFIGURATION.md).
 The iVisit app now supports Google Maps on the web platform, replacing the previous placeholder view.
 
 ## Setup Instructions

@@ -99,6 +99,8 @@ npx supabase functions deploy review-demo-auth --project-ref dlwtcmhdzoklveihuhj
 
 ## OTA Update Procedure (Staging Channel)
 
+**Mandatory before any OTA (including production):** [Routing release configuration and recovery](ROUTING_RELEASE_CONFIGURATION.md). Select the actual release environment explicitly; never infer it from the branch name. Verify the exact exported manifest and a road-following route. The commands below record the historic workflow; when using the current SDK, supply the verified `--environment` and intended `--platform`.
+
 Use this checklist every time you push a code update that needs to reach Google reviewers or staging testers.
 
 ### Full rebuild required (native changes, new deps, version bump)

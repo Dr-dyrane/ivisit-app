@@ -189,6 +189,8 @@ Example shape:
 
 ## Pre-Build Checks
 
+For both store uploads and compatible OTA updates, follow [Routing release configuration and recovery](ROUTING_RELEASE_CONFIGURATION.md). Do not rebuild solely to restore a public JS/config routing token. Verify the exact iOS update separately before advancing the App Store review build.
+
 Run these before the first iOS production build:
 
 ```bash

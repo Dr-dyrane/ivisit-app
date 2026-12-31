@@ -37,6 +37,15 @@ if (!branch || !message) {
   process.exit(1);
 }
 
+// Never rely on the publishing machine's .env or infer staging credentials.
+const releaseEnvironment = branch === "production"
+  ? "production"
+  : process.env.IVISIT_EAS_ENVIRONMENT;
+if (!["production", "preview", "development"].includes(releaseEnvironment)) {
+  console.error("[ota:publish-dual] ABORTED: set IVISIT_EAS_ENVIRONMENT to the verified EAS environment for this non-production branch.");
+  process.exit(1);
+}
+
 // ANDROID MARKER DENSITY LAW gate -- BEFORE any eas update, never after.
 // An OTA that references a drawable the target runtime's embedded build never
 // compiled crashes every install at map mount (Resources$NotFoundException #0x0,
@@ -80,7 +89,7 @@ for (const runtime of SUPPORTED_RUNTIMES) {
   console.log(`\n=== eas update -> branch "${branch}" @ runtime ${runtime} ===`);
   try {
     execSync(
-      `npx eas update --branch ${branch} --message "${message} [rt ${runtime}]" --non-interactive`,
+      `npx eas update --branch ${branch} --environment ${releaseEnvironment} --message "${message} [rt ${runtime}]" --non-interactive`,
       {
         stdio: "inherit",
         env: { ...process.env, ...stagingEnv, IVISIT_RUNTIME_OVERRIDE: runtime },

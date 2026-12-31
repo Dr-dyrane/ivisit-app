@@ -21,6 +21,7 @@ Public client envs:
 - `EXPO_PUBLIC_SUPABASE_URL`
 - `EXPO_PUBLIC_SUPABASE_ANON_KEY`
 - `EXPO_PUBLIC_GOOGLE_MAPS_API_KEY`
+- `EXPO_PUBLIC_MAPBOX_ACCESS_TOKEN` (public routing token; required for road-following routes)
 - `EXPO_PUBLIC_STRIPE_PUBLISHABLE_KEY`
 - `EXPO_PUBLIC_GUMROAD_PRODUCT_URL`
 - `EXPO_PUBLIC_DEBUG_MODE`
@@ -72,6 +73,7 @@ Add envs:
 vercel env add EXPO_PUBLIC_SUPABASE_URL production
 vercel env add EXPO_PUBLIC_SUPABASE_ANON_KEY production
 vercel env add EXPO_PUBLIC_GOOGLE_MAPS_API_KEY production
+vercel env add EXPO_PUBLIC_MAPBOX_ACCESS_TOKEN production
 vercel env add EXPO_PUBLIC_STRIPE_PUBLISHABLE_KEY production
 vercel env add EXPO_PUBLIC_GUMROAD_PRODUCT_URL production
 vercel env add EXPO_PUBLIC_DEBUG_MODE production
@@ -96,6 +98,8 @@ vercel domains add app.ivisit.ng ivisit-app
 ```
 
 ## Validation
+
+**Mandatory routing release gate:** Follow [Routing release configuration and recovery](ROUTING_RELEASE_CONFIGURATION.md). A working Google basemap does not prove that routing works. Verify the exact exported and served web bundle, not simply the dashboard environment-variable list.
 
 Minimum checks before pointing marketing CTA to the web app:
 

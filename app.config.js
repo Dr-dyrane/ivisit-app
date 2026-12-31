@@ -35,6 +35,17 @@ module.exports = ({ config }) => {
     cleanEnvValue(process.env.EXPO_PUBLIC_MAPBOX_ACCESS_TOKEN) ||
     cleanEnvValue(process.env.MAPBOX_ACCESS_TOKEN);
 
+  // Release exports must never ship a Google basemap with routing disabled.
+  // Expo export sets NODE_ENV=production; EAS/Vercel production builds are
+  // included explicitly. Never print credentials or accept a secret sk. token.
+  const releaseExport =
+    process.env.NODE_ENV === "production" ||
+    process.env.VERCEL_ENV === "production" ||
+    process.env.EAS_BUILD_PROFILE === "production";
+  if (releaseExport && !/^pk\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(mapboxAccessToken || "")) {
+    throw new Error("Patient App release blocked: a valid public Mapbox routing token is required. See docs/deployment/ROUTING_RELEASE_CONFIGURATION.md.");
+  }
+
   return {
     ...config,
     name: "iVisit",
