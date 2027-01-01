@@ -1631,3 +1631,23 @@ CREATE TRIGGER guard_active_bed_request_delete BEFORE DELETE ON public.emergency
 
 -- Enable after configuring the dedicated worker endpoint and matching Vault secret.
 -- SELECT cron.schedule('ivisit-reconcile-card-beds','* * * * *','SELECT public.enqueue_card_bed_reconciliation();');
+
+-- Console web push sender: configure these secrets and review hosted delivery
+-- before enabling a separate scheduler. Never send in the notification transaction.
+CREATE OR REPLACE FUNCTION public.enqueue_console_web_push()
+RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
+DECLARE v_url text;v_secret text;v_request bigint;
+BEGIN
+ IF NOT EXISTS(SELECT 1 FROM vault.decrypted_secrets WHERE name='ivisit_console_web_push_enabled' AND decrypted_secret='true') THEN RETURN NULL; END IF;
+ IF NOT EXISTS(SELECT 1 FROM public.user_sessions s WHERE s.session_data->>'kind'='console_web_push_v1'
+   AND (s.session_data->>'expires')::bigint>floor(extract(epoch FROM now())*1000)) THEN RETURN NULL; END IF;
+ SELECT decrypted_secret INTO v_url FROM vault.decrypted_secrets WHERE name='ivisit_console_web_push_url';
+ SELECT decrypted_secret INTO v_secret FROM vault.decrypted_secrets WHERE name='ivisit_console_web_push_sender_secret';
+ IF nullif(v_url,'') IS NULL OR nullif(v_secret,'') IS NULL THEN RETURN NULL; END IF;
+ SELECT net.http_post(url=>v_url,headers=>jsonb_build_object('Authorization','Bearer '||v_secret,'Content-Type','application/json'),body=>'{}'::jsonb,timeout_milliseconds=>30000) INTO v_request;
+ RETURN v_request;
+END $$;
+REVOKE ALL ON FUNCTION public.enqueue_console_web_push() FROM PUBLIC,anon,authenticated,service_role;
+-- Scheduled activation is intentionally held:
+-- SELECT cron.schedule('ivisit-console-web-push','* * * * *','SELECT public.enqueue_console_web_push();');
+-- No secrets, schedule, or push enable in this definition transaction.

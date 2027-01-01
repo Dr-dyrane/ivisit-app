@@ -1352,8 +1352,16 @@ CREATE POLICY "Users see own roles" ON public.user_roles FOR SELECT
 USING (auth.uid() = user_id OR public.p_is_admin());
 
 -- User Sessions: users see own
+DROP POLICY IF EXISTS "Users see own sessions" ON public.user_sessions;
 CREATE POLICY "Users see own sessions" ON public.user_sessions FOR ALL
-USING (auth.uid() = user_id);
+USING (auth.uid() = user_id AND COALESCE(session_data->>'kind','') <> 'console_web_push_v1')
+WITH CHECK (auth.uid() = user_id AND COALESCE(session_data->>'kind','') <> 'console_web_push_v1');
+
+-- Reserved delivery sessions are accessible only via narrow RPCs. Legacy
+-- client-managed sessions retain their original semantics.
+CREATE UNIQUE INDEX IF NOT EXISTS console_push_endpoint_uidx
+ON public.user_sessions ((session_data->'subscription'->>'endpoint'))
+WHERE session_data->>'kind'='console_web_push_v1';
 
 -- iVisit Main Wallet: platform admins only
 CREATE POLICY "Admins manage main wallet" ON public.ivisit_main_wallet FOR ALL USING (public.p_is_admin());

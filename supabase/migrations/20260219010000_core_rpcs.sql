@@ -3318,6 +3318,7 @@ DECLARE
     v_payment_state JSONB;
     v_readiness JSONB;
     v_updated public.emergency_requests%ROWTYPE;
+    v_operator RECORD;
 BEGIN
     SELECT request.* INTO v_request
     FROM public.emergency_requests request
@@ -3469,6 +3470,47 @@ BEGIN
             p_color => 'success'
         );
     END IF;
+
+    -- The existing accepted event remains singular per recipient. Notify only
+    -- active operators of the hospital or dispatch organization (same scopes
+    -- as notify_emergency_events and the emergency request read policy).
+    -- Do not fan out to unrelated platform administrators or patient users.
+    FOR v_operator IN
+        SELECT DISTINCT profile.id, profile.organization_id
+        FROM public.profiles AS profile
+        LEFT JOIN public.hospitals AS hospital ON hospital.id = v_updated.hospital_id
+        WHERE profile.role IN ('org_admin', 'dispatcher', 'admin')
+          AND profile.organization_id IS NOT NULL
+          AND profile.organization_id IN (hospital.organization_id, v_updated.dispatch_organization_id)
+          AND profile.staff_departed_at IS NULL
+          AND profile.onboarding_status IS DISTINCT FROM 'pending'
+          AND profile.id IS DISTINCT FROM v_updated.user_id
+    LOOP
+        PERFORM public.emit_canonical_notification(
+            p_event_key => 'emergency_request:' || p_request_id::TEXT
+                || ':assignment:' || v_assignment.id::TEXT || ':accepted',
+            p_recipient_user_id => v_operator.id,
+            p_type => 'emergency',
+            p_title => 'Ambulance on the way',
+            p_message => 'An ambulance accepted this request. Open Console to track the trip.',
+            p_priority => 'high',
+            p_action_type => 'track_emergency',
+            p_target_id => p_request_id,
+            p_action_data => jsonb_build_object(
+                'id', p_request_id,
+                'requestId', p_request_id,
+                'assignmentId', v_assignment.id
+            ),
+            p_metadata => jsonb_build_object(
+                'eventName', 'emergency_assignment.accepted',
+                'requestId', p_request_id,
+                'assignmentId', v_assignment.id,
+                'recipientOrganizationId', v_operator.organization_id
+            ),
+            p_icon => 'car-outline',
+            p_color => 'success'
+        );
+    END LOOP;
 
     RETURN jsonb_build_object('success', true, 'assignment_id', v_assignment.id, 'request', to_jsonb(v_updated));
 END;
@@ -12875,3 +12917,191 @@ END $$;
 REVOKE ALL ON FUNCTION public.end_ambulance_driver_duty(UUID,UUID,UUID,TIMESTAMPTZ) FROM PUBLIC,anon,authenticated,service_role;
 GRANT EXECUTE ON FUNCTION public.end_ambulance_driver_duty(UUID,UUID,UUID,TIMESTAMPTZ) TO authenticated;
 -- END W07 SCOPED DRIVER DUTY RELEASE
+
+-- Console-only Web Push delivery sessions. Canonical notifications remain
+-- the sole event source. No new tables, no PX App writes, no client sender.
+CREATE OR REPLACE FUNCTION public.console_push_scope(p_actor uuid)
+RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path='' AS $$
+ SELECT jsonb_build_array(p.id,p.role,p.organization_id,p.provider_type)
+ FROM public.profiles p
+ WHERE p.id=p_actor AND p.staff_departed_at IS NULL AND p.onboarding_status IS DISTINCT FROM 'pending'
+   AND p.role IN ('admin','org_admin','dispatcher','provider','viewer','sponsor')
+   AND NOT EXISTS(SELECT 1 FROM public.preferences q WHERE q.user_id=p_actor AND q.notifications_enabled=false)
+$$;
+REVOKE ALL ON FUNCTION public.console_push_scope(uuid) FROM PUBLIC,anon,authenticated,service_role;
+
+CREATE OR REPLACE FUNCTION public.console_push_session_valid(p_actor uuid,p_session uuid)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path='' AS $$
+ SELECT EXISTS(SELECT 1 FROM auth.sessions s WHERE s.id=p_session AND s.user_id=p_actor
+   AND (s.not_after IS NULL OR s.not_after>now()))
+$$;
+REVOKE ALL ON FUNCTION public.console_push_session_valid(uuid,uuid) FROM PUBLIC,anon,authenticated,service_role;
+
+-- Deployment activation is a server-owned seam. A public key in the
+-- frontend alone is NOT evidence that a delivery worker is ready.
+CREATE OR REPLACE FUNCTION public.console_push_available(p_key text)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path='' AS $$
+ SELECT EXISTS(SELECT 1 FROM vault.decrypted_secrets WHERE name='ivisit_console_web_push_enabled' AND decrypted_secret='true')
+ AND EXISTS(SELECT 1 FROM vault.decrypted_secrets WHERE name='ivisit_console_web_push_url' AND nullif(decrypted_secret,'') IS NOT NULL)
+ AND EXISTS(SELECT 1 FROM vault.decrypted_secrets WHERE name='ivisit_console_web_push_sender_secret' AND nullif(decrypted_secret,'') IS NOT NULL)
+ AND EXISTS(SELECT 1 FROM vault.decrypted_secrets WHERE name='ivisit_console_web_push_public_key' AND decrypted_secret=p_key)
+$$;
+REVOKE ALL ON FUNCTION public.console_push_available(text) FROM PUBLIC,anon,authenticated,service_role;
+
+CREATE OR REPLACE FUNCTION public.register_console_web_push(p_id uuid,p_lease uuid,p_subscription jsonb,p_public_key text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
+DECLARE
+ v_actor uuid:=auth.uid(); v_session uuid; v_scope jsonb;
+ v_endpoint text:=p_subscription->>'endpoint';
+ v_key text:=p_subscription->'keys'->>'p256dh'; v_auth text:=p_subscription->'keys'->>'auth';
+ v_expires bigint:=floor(extract(epoch FROM now()+interval '7 days')*1000)::bigint;
+ v_data jsonb;
+BEGIN
+ BEGIN v_session:=(auth.jwt()->>'session_id')::uuid; EXCEPTION WHEN invalid_text_representation THEN RAISE EXCEPTION 'Unavailable'; END;
+ v_scope:=public.console_push_scope(v_actor);
+ IF v_actor IS NULL OR p_id IS NULL OR p_lease IS NULL OR v_scope IS NULL OR NOT public.console_push_session_valid(v_actor,v_session) OR NOT public.console_push_available(p_public_key)
+ THEN RAISE EXCEPTION 'Unavailable'; END IF;
+ -- Only genuine push-service HTTPS hosts; no ports, userinfo, private IPs,
+ -- alternate protocols, redirects or arbitrary sender destinations.
+ IF v_endpoint IS NULL OR length(v_endpoint)>2048 OR
+   v_endpoint !~ '^https://(fcm[.]googleapis[.]com|updates[.]push[.]services[.]mozilla[.]com|web[.]push[.]apple[.]com|[a-z0-9-]+[.]web[.]push[.]apple[.]com)/[^#[:space:]]+$'
+   OR COALESCE(v_key,'') !~ '^[A-Za-z0-9_-]{87}$' OR COALESCE(v_auth,'') !~ '^[A-Za-z0-9_-]{22}$'
+ THEN RAISE EXCEPTION 'Invalid subscription'; END IF;
+ -- One lock per principal; cap active browser leases.
+ PERFORM pg_advisory_xact_lock(hashtextextended(v_actor::text,780021));
+ IF EXISTS(SELECT 1 FROM public.user_sessions WHERE id=p_id) THEN
+   RAISE EXCEPTION 'Subscription already registered';
+ END IF;
+ IF (SELECT count(*) FROM public.user_sessions WHERE user_id=v_actor AND session_data->>'kind'='console_web_push_v1'
+     AND (session_data->>'expires')::bigint>floor(extract(epoch FROM now())*1000))>=8
+ THEN RAISE EXCEPTION 'Too many registered browsers'; END IF;
+ v_data:=jsonb_build_object('kind','console_web_push_v1','lease',p_lease,'auth_session',v_session,'scope',v_scope,
+   'expires',v_expires,'vapid_public_key',p_public_key,'cursor_time',now(),'cursor_id','00000000-0000-0000-0000-000000000000',
+   'subscription',jsonb_build_object('endpoint',v_endpoint,'keys',jsonb_build_object('p256dh',v_key,'auth',v_auth)));
+ INSERT INTO public.user_sessions(id,user_id,last_active,session_data) VALUES(p_id,v_actor,now(),v_data);
+ RETURN jsonb_build_object('id',p_id,'lease',p_lease,'expires',v_expires,'scope',v_scope);
+END $$;
+REVOKE ALL ON FUNCTION public.register_console_web_push(uuid,uuid,jsonb,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.register_console_web_push(uuid,uuid,jsonb,text) TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.get_console_web_push(p_id uuid,p_lease uuid,p_endpoint text)
+RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path='' AS $$
+ SELECT jsonb_build_object('id',s.id,'lease',s.session_data->>'lease','expires',(s.session_data->>'expires')::bigint)
+ FROM public.user_sessions s
+ WHERE s.id=p_id AND s.user_id=auth.uid() AND s.session_data->>'kind'='console_web_push_v1'
+   AND s.session_data->>'lease'=p_lease::text AND s.session_data->'subscription'->>'endpoint'=p_endpoint
+   AND s.session_data->>'auth_session'=auth.jwt()->>'session_id'
+   AND s.session_data->'scope'=public.console_push_scope(s.user_id)
+   AND public.console_push_available(s.session_data->>'vapid_public_key')
+   AND (s.session_data->>'expires')::bigint>floor(extract(epoch FROM now())*1000)
+   AND public.console_push_session_valid(s.user_id,(s.session_data->>'auth_session')::uuid)
+$$;
+REVOKE ALL ON FUNCTION public.get_console_web_push(uuid,uuid,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.get_console_web_push(uuid,uuid,text) TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.revoke_console_web_push(p_id uuid,p_lease uuid)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
+BEGIN
+ DELETE FROM public.user_sessions WHERE id=p_id AND user_id=auth.uid()
+  AND session_data->>'kind'='console_web_push_v1' AND session_data->>'lease'=p_lease::text;
+ RETURN NOT EXISTS(SELECT 1 FROM public.user_sessions WHERE id=p_id AND user_id=auth.uid() AND session_data->>'kind'='console_web_push_v1');
+END $$;
+REVOKE ALL ON FUNCTION public.revoke_console_web_push(uuid,uuid) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.revoke_console_web_push(uuid,uuid) TO authenticated;
+
+-- Claim at most one unread canonical event per valid device in each batch.
+-- Advance the cursor transactionally before network I/O: best-effort
+-- delivery (no duplicate dispatch after uncertain provider reply). The
+-- canonical in-app inbox remains authoritative and never loses events.
+CREATE OR REPLACE FUNCTION public.claim_console_web_push(p_limit integer,p_public_key text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
+DECLARE s record; n record; v_jobs jsonb:='[]'::jsonb;
+BEGIN
+ IF NOT public.console_push_available(p_public_key) THEN RETURN v_jobs; END IF;
+ -- Bound expired/revoked cleanup to the reserved server-owned session type.
+ DELETE FROM public.user_sessions WHERE id IN (
+   SELECT u.id FROM public.user_sessions u WHERE u.session_data->>'kind'='console_web_push_v1'
+    AND ((u.session_data->>'expires')::bigint<=floor(extract(epoch FROM now())*1000)
+      OR NOT public.console_push_session_valid(u.user_id,(u.session_data->>'auth_session')::uuid))
+    LIMIT 100 FOR UPDATE SKIP LOCKED);
+ FOR s IN SELECT u.* FROM public.user_sessions u
+   WHERE u.session_data->>'kind'='console_web_push_v1'
+     AND (u.session_data->>'expires')::bigint>floor(extract(epoch FROM now())*1000)
+     AND u.session_data->'scope'=public.console_push_scope(u.user_id)
+     AND u.session_data->>'vapid_public_key'=p_public_key
+     AND public.console_push_session_valid(u.user_id,(u.session_data->>'auth_session')::uuid)
+     AND EXISTS(SELECT 1 FROM public.notifications q WHERE q.user_id=u.user_id AND q.event_key IS NOT NULL AND NOT q.read AND q.dismissed_at IS NULL
+       AND q.created_at>now()-interval '5 minutes'
+       AND (q.created_at,q.id)>((u.session_data->>'cursor_time')::timestamptz,(u.session_data->>'cursor_id')::uuid))
+   ORDER BY u.last_active,u.id LIMIT LEAST(GREATEST(COALESCE(p_limit,1),1),100) FOR UPDATE SKIP LOCKED
+ LOOP
+   SELECT q.id,q.created_at,
+      CASE WHEN q.type='emergency' AND q.action_type='track_emergency'
+        AND q.metadata->>'recipientOrganizationId'=s.session_data->'scope'->>2
+        AND q.target_id IS NOT NULL
+        AND q.event_key='emergency_request:'||q.target_id::text||':assignment:'||(q.metadata->>'assignmentId')||':accepted'
+        AND q.action_data->>'requestId'=q.target_id::text
+        AND q.action_data->>'assignmentId'=q.metadata->>'assignmentId'
+      THEN 'tracking' ELSE 'generic' END AS hint
+     INTO n FROM public.notifications q WHERE q.user_id=s.user_id AND q.event_key IS NOT NULL AND NOT q.read
+    AND q.dismissed_at IS NULL AND q.created_at>now()-interval '5 minutes'
+    AND (q.created_at,q.id)>((s.session_data->>'cursor_time')::timestamptz,(s.session_data->>'cursor_id')::uuid)
+    ORDER BY q.created_at,q.id LIMIT 1;
+   IF FOUND THEN
+     UPDATE public.user_sessions SET last_active=now(),session_data=session_data||jsonb_build_object('cursor_time',n.created_at,'cursor_id',n.id) WHERE id=s.id;
+     v_jobs:=v_jobs||jsonb_build_array(jsonb_build_object('device',s.id,'lease',s.session_data->>'lease','subscription',s.session_data->'subscription',
+       'id',n.id,'hint',n.hint,'expires',LEAST((s.session_data->>'expires')::bigint,floor(extract(epoch FROM n.created_at+interval '5 minutes')*1000)::bigint,floor(extract(epoch FROM now()+interval '5 minutes')*1000)::bigint)));
+   END IF;
+ END LOOP;
+ RETURN v_jobs;
+END $$;
+REVOKE ALL ON FUNCTION public.claim_console_web_push(integer,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.claim_console_web_push(integer,text) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.verify_console_web_push_claim(p_id uuid,p_lease uuid,p_event uuid)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path='' AS $$
+ SELECT EXISTS(SELECT 1 FROM public.user_sessions s JOIN public.notifications n ON n.user_id=s.user_id AND n.id=p_event
+  WHERE s.id=p_id AND s.session_data->>'kind'='console_web_push_v1' AND s.session_data->>'lease'=p_lease::text
+    AND s.session_data->'scope'=public.console_push_scope(s.user_id)
+   AND public.console_push_available(s.session_data->>'vapid_public_key')
+    AND public.console_push_session_valid(s.user_id,(s.session_data->>'auth_session')::uuid)
+    AND (s.session_data->>'expires')::bigint>floor(extract(epoch FROM now())*1000)
+    AND n.event_key IS NOT NULL AND NOT n.read AND n.dismissed_at IS NULL AND n.created_at>now()-interval '5 minutes')
+$$;
+REVOKE ALL ON FUNCTION public.verify_console_web_push_claim(uuid,uuid,uuid) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.verify_console_web_push_claim(uuid,uuid,uuid) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.expire_console_web_push(p_id uuid,p_lease uuid)
+RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path='' AS $$
+ DELETE FROM public.user_sessions WHERE id=p_id AND session_data->>'kind'='console_web_push_v1' AND session_data->>'lease'=p_lease::text
+$$;
+REVOKE ALL ON FUNCTION public.expire_console_web_push(uuid,uuid) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.expire_console_web_push(uuid,uuid) TO service_role;
+
+-- Scope loss is permanent for this delivery lease even if a role changes back.
+CREATE OR REPLACE FUNCTION public.invalidate_console_web_push_scope()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
+BEGIN
+ IF (OLD.role,OLD.organization_id,OLD.provider_type,OLD.staff_departed_at,OLD.onboarding_status)
+    IS DISTINCT FROM (NEW.role,NEW.organization_id,NEW.provider_type,NEW.staff_departed_at,NEW.onboarding_status) THEN
+   DELETE FROM public.user_sessions WHERE user_id=NEW.id AND session_data->>'kind'='console_web_push_v1';
+ END IF;
+ RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION public.invalidate_console_web_push_scope() FROM PUBLIC,anon,authenticated,service_role;
+DROP TRIGGER IF EXISTS invalidate_console_web_push_scope ON public.profiles;
+CREATE TRIGGER invalidate_console_web_push_scope AFTER UPDATE OF role,organization_id,provider_type,staff_departed_at,onboarding_status
+ ON public.profiles FOR EACH ROW EXECUTE FUNCTION public.invalidate_console_web_push_scope();
+
+CREATE OR REPLACE FUNCTION public.invalidate_console_web_push_preference()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
+BEGIN
+ IF NEW.notifications_enabled=false THEN
+   DELETE FROM public.user_sessions WHERE user_id=NEW.user_id AND session_data->>'kind'='console_web_push_v1';
+ END IF;
+ RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION public.invalidate_console_web_push_preference() FROM PUBLIC,anon,authenticated,service_role;
+DROP TRIGGER IF EXISTS invalidate_console_web_push_preference ON public.preferences;
+CREATE TRIGGER invalidate_console_web_push_preference AFTER INSERT OR UPDATE OF notifications_enabled
+ ON public.preferences FOR EACH ROW EXECUTE FUNCTION public.invalidate_console_web_push_preference();

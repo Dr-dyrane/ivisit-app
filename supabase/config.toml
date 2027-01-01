@@ -475,3 +475,8 @@ entrypoint = "./functions/webhooks/stripe-webhook/index.ts"
 enabled = true
 verify_jwt = false
 entrypoint = "./functions/payments/reconcile-card-beds/index.ts"
+
+# Internal worker verifies its dedicated sender secret, not user JWTs.
+[functions.console-web-push]
+verify_jwt = false
+entrypoint = "./functions/console-web-push/index.ts"
