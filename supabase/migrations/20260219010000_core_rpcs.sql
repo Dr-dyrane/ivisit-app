@@ -242,14 +242,24 @@ RETURNS TABLE (
     profile_organization_id UUID,
     profile_display_id TEXT
 ) AS $$
+DECLARE
+    v_actor public.profiles%ROWTYPE;
+    v_organization_id UUID := p_organization_id;
 BEGIN
-    -- Security: Only allow admins/org_admins/dispatchers to call this
-    IF NOT EXISTS (
-        SELECT 1 FROM public.profiles 
-        WHERE profiles.id = auth.uid() 
-        AND role IN ('admin', 'org_admin', 'dispatcher')
-    ) THEN
-        RAISE EXCEPTION 'Unauthorized: Access denied';
+    SELECT * INTO v_actor FROM public.profiles p WHERE p.id = auth.uid();
+    IF auth.uid() IS NULL OR NOT FOUND
+       OR v_actor.role IS NULL OR v_actor.role NOT IN ('admin', 'org_admin', 'dispatcher')
+       OR v_actor.staff_departed_at IS NOT NULL THEN
+        RAISE EXCEPTION 'Unauthorized: Access denied' USING ERRCODE = '42501';
+    END IF;
+    IF v_actor.role <> 'admin' THEN
+        IF v_actor.organization_id IS NULL
+           OR (p_organization_id IS NOT NULL AND p_organization_id IS DISTINCT FROM v_actor.organization_id)
+           OR NOT EXISTS (SELECT 1 FROM public.organizations o
+                          WHERE o.id = v_actor.organization_id AND o.is_active IS TRUE) THEN
+            RAISE EXCEPTION 'Organization scope does not match' USING ERRCODE = '42501';
+        END IF;
+        v_organization_id := v_actor.organization_id;
     END IF;
 
     RETURN QUERY
@@ -259,7 +269,7 @@ BEGIN
         au.phone::TEXT, 
         au.last_sign_in_at, 
         au.created_at, 
-        au.raw_user_meta_data,
+        CASE WHEN v_actor.role = 'admin' THEN au.raw_user_meta_data ELSE '{}'::JSONB END,
         p.role::TEXT as profile_role,
         p.username::TEXT as profile_username,
         p.first_name::TEXT as profile_first_name,
@@ -271,9 +281,155 @@ BEGIN
         p.display_id::TEXT as profile_display_id
     FROM auth.users au
     LEFT JOIN public.profiles p ON au.id = p.id
-    WHERE (p_organization_id IS NULL OR p.organization_id = p_organization_id);
+    WHERE (v_organization_id IS NULL OR p.organization_id = v_organization_id)
+      AND (v_actor.role = 'admin' OR
+           (p.role IN ('provider', 'org_admin', 'dispatcher', 'viewer') AND p.staff_departed_at IS NULL));
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public;
+REVOKE ALL ON FUNCTION public.get_all_auth_users(UUID) FROM PUBLIC, anon, service_role;
+GRANT EXECUTE ON FUNCTION public.get_all_auth_users(UUID) TO authenticated;
+
+-- BEGIN SCOPED CONSOLE USERS DIRECTORY (source-only W04)
+-- Direct profiles SELECT intentionally remains owner/platform-admin only. This
+-- receiver projects the operational staff directory with canonical server scope
+-- and bounded pagination; no caller-supplied organization can widen that scope.
+CREATE OR REPLACE FUNCTION public.console_users_directory(
+    p_organization_id UUID DEFAULT NULL,
+    p_record_id UUID DEFAULT NULL,
+    p_roles TEXT[] DEFAULT NULL,
+    p_provider_types TEXT[] DEFAULT NULL,
+    p_verified BOOLEAN DEFAULT NULL,
+    p_onboarding_status TEXT DEFAULT NULL,
+    p_search TEXT DEFAULT NULL,
+    p_created_from TIMESTAMPTZ DEFAULT NULL,
+    p_created_through TIMESTAMPTZ DEFAULT NULL,
+    p_sort_key TEXT DEFAULT 'created_at',
+    p_sort_direction TEXT DEFAULT 'desc',
+    p_limit INTEGER DEFAULT 25,
+    p_offset INTEGER DEFAULT 0,
+    p_force_empty BOOLEAN DEFAULT false
+)
+RETURNS JSONB LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public
+AS $$
+DECLARE
+    v_actor public.profiles%ROWTYPE;
+    v_organization_id UUID := p_organization_id;
+    v_search TEXT := LOWER(BTRIM(REGEXP_REPLACE(COALESCE(p_search, ''), '[%_,]', ' ', 'g')));
+    v_data JSONB;
+    v_count BIGINT;
+    v_stats JSONB;
+BEGIN
+    SELECT * INTO v_actor FROM public.profiles p WHERE p.id = auth.uid();
+    IF auth.uid() IS NULL OR NOT FOUND
+       OR v_actor.role IS NULL OR v_actor.role NOT IN ('admin', 'org_admin')
+       OR v_actor.staff_departed_at IS NOT NULL THEN
+        RAISE EXCEPTION 'DIRECTORY_NOT_AUTHORIZED' USING ERRCODE = '42501';
+    END IF;
+    IF v_actor.role = 'org_admin' THEN
+        IF v_actor.organization_id IS NULL
+           OR (p_organization_id IS NOT NULL AND p_organization_id IS DISTINCT FROM v_actor.organization_id)
+           OR NOT EXISTS (SELECT 1 FROM public.organizations o
+                          WHERE o.id = v_actor.organization_id AND o.is_active IS TRUE) THEN
+            RAISE EXCEPTION 'DIRECTORY_NOT_AUTHORIZED' USING ERRCODE = '42501';
+        END IF;
+        v_organization_id := v_actor.organization_id;
+    ELSIF p_organization_id IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM public.organizations o WHERE o.id = p_organization_id) THEN
+        RAISE EXCEPTION 'DIRECTORY_ORGANIZATION_INVALID' USING ERRCODE = '22023';
+    END IF;
+
+    IF p_limit IS NULL OR p_limit < 1 OR p_limit > 120
+       OR p_offset IS NULL OR p_offset < 0
+       OR p_force_empty IS NULL
+       OR p_sort_key IS NULL OR p_sort_key NOT IN ('created_at','updated_at','username','email','role')
+       OR p_sort_direction IS NULL OR p_sort_direction NOT IN ('asc','desc')
+       OR (p_roles IS NOT NULL AND EXISTS (SELECT 1 FROM unnest(p_roles) r
+           WHERE r IS NULL OR r NOT IN ('patient','provider','admin','org_admin','dispatcher','viewer','sponsor')))
+       OR (p_provider_types IS NOT NULL AND EXISTS (SELECT 1 FROM unnest(p_provider_types) t
+           WHERE t IS NULL OR t NOT IN ('hospital','ambulance_service','ambulance','doctor','driver','paramedic','pharmacy','clinic')))
+       OR (p_onboarding_status IS NOT NULL AND p_onboarding_status NOT IN ('all','pending','complete','skipped'))
+       OR LENGTH(v_search) > 256
+       OR (p_created_from IS NOT NULL AND p_created_through IS NOT NULL AND p_created_from > p_created_through)
+       THEN
+        RAISE EXCEPTION 'DIRECTORY_FILTER_INVALID' USING ERRCODE = '22023';
+    END IF;
+
+    -- A single SQL statement supplies rows and exact counts from one snapshot.
+    -- The base filter intentionally excludes role/verified/onboarding/force-empty
+    -- to preserve the existing KPI semantics; record ID never widens scope.
+    WITH scope_rows AS MATERIALIZED (
+        SELECT p.*
+        FROM public.profiles p
+        WHERE (v_organization_id IS NULL OR p.organization_id = v_organization_id)
+          AND (v_actor.role = 'admin' OR
+               (p.role IN ('provider','org_admin','dispatcher','viewer') AND p.staff_departed_at IS NULL))
+          AND (COALESCE(cardinality(p_provider_types),0) = 0 OR p.provider_type = ANY(p_provider_types))
+          AND (p_created_from IS NULL OR p.created_at >= p_created_from)
+          AND (p_created_through IS NULL OR p.created_at <= p_created_through)
+          AND (v_search = ''
+               OR strpos(LOWER(COALESCE(p.username,'')),v_search) > 0
+               OR strpos(LOWER(COALESCE(p.email,'')),v_search) > 0
+               OR strpos(LOWER(COALESCE(p.phone,'')),v_search) > 0
+               OR strpos(LOWER(COALESCE(p.full_name,'')),v_search) > 0)
+    ), filtered AS MATERIALIZED (
+        SELECT p.*
+        FROM scope_rows p
+        WHERE NOT p_force_empty
+          AND (p_record_id IS NULL OR p.id = p_record_id)
+          AND (COALESCE(cardinality(p_roles),0) = 0 OR p.role = ANY(p_roles))
+          AND (p_verified IS NULL OR p.bvn_verified = p_verified)
+          AND (p_onboarding_status IS NULL OR p_onboarding_status = 'all' OR p.onboarding_status = p_onboarding_status)
+    ), ordered AS (
+        SELECT p.*, ROW_NUMBER() OVER (ORDER BY
+            CASE WHEN p_sort_key='created_at' AND p_sort_direction='asc' THEN p.created_at END ASC NULLS LAST,
+            CASE WHEN p_sort_key='created_at' AND p_sort_direction='desc' THEN p.created_at END DESC NULLS LAST,
+            CASE WHEN p_sort_key='updated_at' AND p_sort_direction='asc' THEN p.updated_at END ASC NULLS LAST,
+            CASE WHEN p_sort_key='updated_at' AND p_sort_direction='desc' THEN p.updated_at END DESC NULLS LAST,
+            CASE WHEN p_sort_key='username' AND p_sort_direction='asc' THEN p.username END ASC NULLS LAST,
+            CASE WHEN p_sort_key='username' AND p_sort_direction='desc' THEN p.username END DESC NULLS LAST,
+            CASE WHEN p_sort_key='email' AND p_sort_direction='asc' THEN p.email END ASC NULLS LAST,
+            CASE WHEN p_sort_key='email' AND p_sort_direction='desc' THEN p.email END DESC NULLS LAST,
+            CASE WHEN p_sort_key='role' AND p_sort_direction='asc' THEN p.role END ASC NULLS LAST,
+            CASE WHEN p_sort_key='role' AND p_sort_direction='desc' THEN p.role END DESC NULLS LAST,
+            p.id ASC
+        ) AS directory_row
+        FROM filtered p
+    ), page AS (
+        SELECT p.* FROM ordered p ORDER BY p.directory_row
+        LIMIT CASE WHEN p_record_id IS NOT NULL THEN 1 ELSE p_limit END
+        OFFSET CASE WHEN p_record_id IS NOT NULL THEN 0 ELSE p_offset END
+    ), projected AS (
+        SELECT p.directory_row, jsonb_build_object(
+            'id', p.id, 'email', p.email, 'phone', p.phone,
+            'username',p.username,'first_name',p.first_name,'last_name',p.last_name,'full_name',p.full_name,
+            'image_uri',p.image_uri,'avatar_url',p.avatar_url,
+            'role',p.role,'provider_type',p.provider_type,'organization_id',p.organization_id,
+            'organization_name',COALESCE(o.name,p.organization_name),'display_id',p.display_id,
+            'bvn_verified',p.bvn_verified,'onboarding_status',p.onboarding_status,
+            'created_at',p.created_at,'updated_at',p.updated_at,'staff_departed_at',p.staff_departed_at,
+            'is_active',to_jsonb(p)->'is_active','assigned_ambulance_id',p.assigned_ambulance_id,
+            'last_sign_in_at',au.last_sign_in_at
+        ) || CASE WHEN v_actor.role = 'admin' THEN jsonb_build_object(
+            'address',p.address,'date_of_birth',p.date_of_birth,'gender',p.gender,
+            'payout_method_last4',p.payout_method_last4,'payout_method_brand',p.payout_method_brand
+        ) ELSE '{}'::JSONB END AS row_json
+        FROM page p
+        LEFT JOIN auth.users au ON au.id = p.id
+        LEFT JOIN public.organizations o ON o.id = p.organization_id
+    )
+    SELECT
+        COALESCE((SELECT jsonb_agg(row_json ORDER BY directory_row) FROM projected),'[]'::JSONB),
+        (SELECT COUNT(*) FROM filtered),
+        (SELECT jsonb_build_object('total',COUNT(*),'provider',COUNT(*) FILTER (WHERE role='provider'),
+            'org_admin',COUNT(*) FILTER (WHERE role='org_admin'),'patient',COUNT(*) FILTER (WHERE role='patient'),
+            'verified',COUNT(*) FILTER (WHERE bvn_verified IS TRUE)) FROM scope_rows)
+    INTO v_data,v_count,v_stats;
+    RETURN jsonb_build_object('data',v_data,'count',v_count,'stats',v_stats,'statsError',NULL);
+END;
+$$;
+REVOKE ALL ON FUNCTION public.console_users_directory(UUID,UUID,TEXT[],TEXT[],BOOLEAN,TEXT,TEXT,TIMESTAMPTZ,TIMESTAMPTZ,TEXT,TEXT,INTEGER,INTEGER,BOOLEAN) FROM PUBLIC,anon,service_role;
+GRANT EXECUTE ON FUNCTION public.console_users_directory(UUID,UUID,TEXT[],TEXT[],BOOLEAN,TEXT,TEXT,TIMESTAMPTZ,TIMESTAMPTZ,TEXT,TEXT,INTEGER,INTEGER,BOOLEAN) TO authenticated;
+-- END SCOPED CONSOLE USERS DIRECTORY
 
 -- 🏯 Module 12: Console & Admin Logic
 -- RPCs for Console Admin Management
@@ -286,6 +442,13 @@ DECLARE
     v_features TEXT[];
     v_h public.hospitals%ROWTYPE;
     v_b jsonb;
+    v_capacity_change boolean;
+    v_review jsonb;
+    v_initial jsonb;
+    v_guarded boolean;
+    v_initial_receipt boolean := false;
+    v_actor_active boolean;
+    v_capacity_receipt boolean := false;
     v_projected jsonb; v_key text; v_value jsonb; v_category text; v_count integer;
     v_specialties TEXT[];
     v_service_types TEXT[];
@@ -299,13 +462,52 @@ BEGIN
         RAISE EXCEPTION 'Hospital id and payload are required';
     END IF;
 
+    v_capacity_change := payload ?| ARRAY['available_beds','icu_beds_available','total_beds','bed_availability'];
+    v_review := payload->'bed_capacity_review';
+    v_initial := payload->'initial_bed_inventory';
+    v_guarded := payload ?| ARRAY['bed_capacity_review','initial_bed_inventory'];
+    IF payload ? 'initial_bed_inventory' AND (
+        payload ? 'bed_capacity_review' OR
+        NOT (payload ?& ARRAY['total_beds','available_beds']) OR
+        (payload - ARRAY['initial_bed_inventory','total_beds','available_beds','icu_beds_available']) <> '{}'::jsonb OR
+        jsonb_typeof(v_initial) IS DISTINCT FROM 'object' OR
+        NOT (v_initial ?& ARRAY['version','expected_updated_at','expected_bed_availability']) OR
+        (v_initial - ARRAY['version','expected_updated_at','expected_bed_availability']) <> '{}'::jsonb OR
+        v_initial->>'version' IS DISTINCT FROM 'initial-bed-inventory-v1' OR
+        jsonb_typeof(v_initial->'expected_updated_at') IS DISTINCT FROM 'string' OR
+        jsonb_typeof(v_initial->'expected_bed_availability') IS DISTINCT FROM 'object' OR
+        jsonb_typeof(payload->'total_beds') IS DISTINCT FROM 'number' OR
+        jsonb_typeof(payload->'available_beds') IS DISTINCT FROM 'number' OR
+        (payload ? 'icu_beds_available' AND jsonb_typeof(payload->'icu_beds_available') IS DISTINCT FROM 'number')
+    ) THEN RAISE EXCEPTION 'INITIAL_BED_INVENTORY_INVALID'; END IF;
+    -- A review marker is valid only with an explicit capacity edit. No
+    -- unknown or unrelated changes can be smuggled into a reviewed request.
+    IF payload ? 'bed_capacity_review' AND (NOT v_capacity_change OR
+        jsonb_typeof(v_review) IS DISTINCT FROM 'object' OR
+        (payload - ARRAY['available_beds','icu_beds_available','total_beds','bed_availability','bed_capacity_review','updated_at']) <> '{}'::jsonb) THEN
+        RAISE EXCEPTION 'BED_CAPACITY_REVIEW_INVALID';
+    END IF;
+    -- Compatibility gate: older manual/SDK callers remain on their existing
+    -- contract until their reviewed adapters are deployed together. Ivi's
+    -- new live writer remains off; it must never use this legacy path.
+
     IF v_is_service_role THEN
         v_is_platform_admin := true;
     ELSE
-        SELECT profile.role, profile.organization_id
-        INTO v_actor_role, v_actor_org_id
-        FROM public.profiles profile
-        WHERE profile.id = auth.uid();
+        IF v_guarded THEN
+            -- Keep role, organization and active state stable until the
+            -- capacity edit commits. Role changes serialize with this lock.
+            SELECT profile.role, profile.organization_id, profile.staff_departed_at IS NULL
+            INTO v_actor_role, v_actor_org_id, v_actor_active
+            FROM public.profiles profile
+            WHERE profile.id = auth.uid() FOR SHARE;
+            IF v_actor_active IS DISTINCT FROM true THEN RAISE EXCEPTION 'BED_CAPACITY_ACCESS_CHANGED'; END IF;
+        ELSE
+            SELECT profile.role, profile.organization_id
+            INTO v_actor_role, v_actor_org_id
+            FROM public.profiles profile
+            WHERE profile.id = auth.uid();
+        END IF;
 
         v_is_platform_admin := v_actor_role = 'admin';
 
@@ -363,8 +565,105 @@ BEGIN
         THEN (SELECT COALESCE(array_agg(x), '{}') FROM jsonb_array_elements_text(payload->'service_types') t(x))
         ELSE NULL END;
 
-    IF payload ?| ARRAY['available_beds','icu_beds_available','total_beds','bed_availability'] THEN
+    IF v_capacity_change THEN
+        IF v_guarded AND NOT v_is_service_role AND v_actor_role='org_admin' THEN
+            PERFORM 1 FROM public.organizations
+            WHERE id=v_actor_org_id AND is_active=true FOR SHARE;
+            IF NOT FOUND THEN RAISE EXCEPTION 'BED_CAPACITY_ACCESS_CHANGED'; END IF;
+        END IF;
         SELECT * INTO v_h FROM public.hospitals WHERE id=target_hospital_id FOR UPDATE;
+        IF NOT FOUND THEN RAISE EXCEPTION 'BED_CAPACITY_ACCESS_CHANGED'; END IF;
+        -- The locked row, not a previous unlocked authorization check,
+        -- decides organization ownership at the mutation boundary.
+        IF v_guarded AND (
+            v_h.provider_type IS DISTINCT FROM 'hospital' OR v_h.retired_at IS NOT NULL OR
+            (NOT v_is_service_role AND v_actor_role='org_admin' AND v_h.organization_id IS DISTINCT FROM v_actor_org_id)
+        ) THEN RAISE EXCEPTION 'BED_CAPACITY_ACCESS_CHANGED'; END IF;
+        IF payload ? 'initial_bed_inventory' THEN
+            -- Existing recovered setup contract is intentionally narrower
+            -- than editing a mature inventory. A blank, manually registered,
+            -- organization-owned hospital can be initialized exactly once.
+            IF v_h.organization_id IS NULL OR v_h.provider_type IS DISTINCT FROM 'hospital' OR
+                v_h.provider_source IS DISTINCT FROM 'manual_seed' OR
+                v_h.total_beds IS DISTINCT FROM 0 OR v_h.available_beds IS DISTINCT FROM 0 OR
+                v_h.icu_beds_available IS DISTINCT FROM 0 OR v_h.updated_at IS NULL OR
+                v_h.bed_availability IS NULL OR
+                v_h.bed_availability NOT IN ('{}'::jsonb,'{"standard":0,"icu":0,"available":0,"total":0}'::jsonb)
+            THEN RAISE EXCEPTION 'INITIAL_BED_INVENTORY_NOT_BLANK'; END IF;
+            IF (v_initial->>'expected_updated_at')::timestamptz IS DISTINCT FROM v_h.updated_at OR
+                v_initial->'expected_bed_availability' IS DISTINCT FROM v_h.bed_availability
+            THEN RAISE EXCEPTION 'BED_CAPACITY_REVIEW_STALE'; END IF;
+            -- Pending managed hospitals may stage inventory only while explicitly
+            -- offline and ineligible. Inventory never serves as approval or activation.
+            IF v_h.management_activation_pending IS TRUE THEN
+                IF v_h.status IS DISTINCT FROM 'offline'
+                   OR v_h.verified IS DISTINCT FROM false
+                   OR v_h.verification_status IS DISTINCT FROM 'pending'
+                   OR v_h.emergency_eligible IS DISTINCT FROM false
+                   OR v_h.booking_eligible IS DISTINCT FROM false
+                   OR v_h.dispatch_eligible IS DISTINCT FROM false THEN
+                    RAISE EXCEPTION 'INITIAL_BED_INVENTORY_APPROVAL_REQUIRED';
+                END IF;
+            ELSIF v_h.status = 'offline' AND (
+                v_h.management_activation_pending IS DISTINCT FROM false
+                OR v_h.verified IS DISTINCT FROM true
+                OR v_h.verification_status IS DISTINCT FROM 'verified'
+                OR v_h.booking_eligible IS DISTINCT FROM false
+                OR v_h.dispatch_eligible IS DISTINCT FROM false
+            ) THEN
+                RAISE EXCEPTION 'INITIAL_BED_INVENTORY_APPROVAL_REQUIRED';
+            END IF;
+            IF v_h.status = 'offline' THEN
+                PERFORM 1 FROM public.organizations
+                 WHERE id=v_h.organization_id AND is_active IS TRUE
+                   AND verification_status='verified' FOR SHARE;
+                IF NOT FOUND THEN RAISE EXCEPTION 'BED_CAPACITY_ACCESS_CHANGED'; END IF;
+            END IF;
+            -- A history-bearing facility at zero is reconciliation, not
+            -- cold-start inventory. Match the recovered Demo restriction.
+            IF EXISTS(SELECT 1 FROM public.emergency_requests e
+                WHERE e.hospital_id=v_h.id AND e.service_type='bed')
+            THEN RAISE EXCEPTION 'INITIAL_BED_INVENTORY_HAS_RESERVATIONS'; END IF;
+            IF (payload->>'total_beds')::integer<=0 OR
+                (payload->>'available_beds')::integer<0 OR
+                (payload->>'available_beds')::integer>(payload->>'total_beds')::integer OR
+                coalesce((payload->>'icu_beds_available')::integer,0)<0 OR
+                coalesce((payload->>'icu_beds_available')::integer,0)>(payload->>'available_beds')::integer
+            THEN RAISE EXCEPTION 'INITIAL_BED_INVENTORY_INVALID'; END IF;
+            v_initial_receipt:=true;
+        END IF;
+        IF payload ? 'bed_capacity_review' THEN
+            IF v_review->>'version' IS DISTINCT FROM 'bed-capacity-review-v1' OR
+                NOT (v_review ?& ARRAY['version','expected_updated_at','expected_total_beds',
+                    'expected_available_beds','expected_icu_beds_available','expected_bed_availability',
+                    'confirmed_inventory']) OR
+                (v_review - ARRAY['version','expected_updated_at','expected_total_beds','expected_available_beds',
+                   'expected_icu_beds_available','expected_bed_availability','confirmed_inventory']) <> '{}'::jsonb OR
+                jsonb_typeof(v_review->'expected_updated_at') IS DISTINCT FROM 'string' OR
+                jsonb_typeof(v_review->'confirmed_inventory') IS DISTINCT FROM 'boolean' OR
+                jsonb_typeof(v_review->'expected_total_beds') IS DISTINCT FROM 'number' OR
+                jsonb_typeof(v_review->'expected_available_beds') IS DISTINCT FROM 'number' OR
+                jsonb_typeof(v_review->'expected_icu_beds_available') IS DISTINCT FROM 'number' OR
+                jsonb_typeof(v_review->'expected_bed_availability') NOT IN ('object','null') OR
+                (payload ? 'total_beds' AND jsonb_typeof(payload->'total_beds') IS DISTINCT FROM 'number') OR
+                (payload ? 'available_beds' AND jsonb_typeof(payload->'available_beds') IS DISTINCT FROM 'number') OR
+                (payload ? 'icu_beds_available' AND jsonb_typeof(payload->'icu_beds_available') IS DISTINCT FROM 'number')
+            THEN RAISE EXCEPTION 'BED_CAPACITY_REVIEW_INVALID'; END IF;
+            -- Reservation transitions and other capacity writes share this
+            -- hospital lock. Compare exact reviewed revision and inventory
+            -- only AFTER acquiring it; even same-timestamp stock changes fail.
+            IF v_h.updated_at IS NULL OR
+                (v_review->>'expected_updated_at')::timestamptz IS DISTINCT FROM v_h.updated_at OR
+                v_review->'expected_total_beds' IS DISTINCT FROM coalesce(to_jsonb(v_h.total_beds),'null'::jsonb) OR
+                v_review->'expected_available_beds' IS DISTINCT FROM coalesce(to_jsonb(v_h.available_beds),'null'::jsonb) OR
+                v_review->'expected_icu_beds_available' IS DISTINCT FROM coalesce(to_jsonb(v_h.icu_beds_available),'null'::jsonb) OR
+                v_review->'expected_bed_availability' IS DISTINCT FROM coalesce(to_jsonb(v_h.bed_availability),'null'::jsonb)
+            THEN RAISE EXCEPTION 'BED_CAPACITY_REVIEW_STALE'; END IF;
+            IF payload ? 'total_beds' AND (payload->>'total_beds')::integer < v_h.total_beds AND
+                v_review->'confirmed_inventory' IS DISTINCT FROM 'true'::jsonb
+            THEN RAISE EXCEPTION 'BED_CAPACITY_INVENTORY_CONFIRMATION_REQUIRED'; END IF;
+            v_capacity_receipt := true;
+        END IF;
         IF payload ? 'bed_availability' THEN
             IF jsonb_typeof(payload->'bed_availability') IS DISTINCT FROM 'object' THEN RAISE EXCEPTION 'INVALID_BED_AVAILABILITY'; END IF;
             v_b:=jsonb_build_object('available_beds',coalesce(nullif(payload->>'available_beds','')::int,v_h.available_beds),
@@ -446,9 +745,16 @@ BEGIN
         features = COALESCE(v_features, features),
         
         updated_at = NOW()
-    WHERE id = target_hospital_id;
+    WHERE id = target_hospital_id
+    RETURNING * INTO v_h;
     
-    RETURN jsonb_build_object('success', true, 'id', target_hospital_id);
+    RETURN jsonb_build_object('success', true, 'id', target_hospital_id) ||
+        CASE WHEN v_capacity_receipt THEN jsonb_build_object('bedCapacityReview','bed-capacity-review-v1') ELSE '{}'::jsonb END ||
+        CASE WHEN v_initial_receipt THEN jsonb_build_object('initialBedInventory','initial-bed-inventory-v1') ELSE '{}'::jsonb END ||
+        CASE WHEN v_capacity_receipt OR v_initial_receipt THEN jsonb_build_object(
+            'capacity',jsonb_build_object('total_beds',v_h.total_beds,'available_beds',v_h.available_beds,
+                 'icu_beds_available',v_h.icu_beds_available,'bed_availability',v_h.bed_availability,'updated_at',v_h.updated_at)
+        ) ELSE '{}'::jsonb END;
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = public;
@@ -2557,6 +2863,10 @@ BEGIN
     UPDATE public.ambulances
     SET profile_id = p_responder_id,
         organization_id = COALESCE(organization_id, v_ambulance.resolved_org_id),
+        -- Same-driver active staffing returns above. A new staffing generation
+        -- must establish its own freshness; keep last known position and sequence.
+        location_received_at = NULL,
+        telemetry_lease_expires_at = NULL,
         updated_at = NOW()
     WHERE id = p_ambulance_id;
 
@@ -7191,6 +7501,21 @@ BEGIN
         RAISE EXCEPTION 'Schedule overlaps an existing shift';
     END IF;
 
+    -- A committed identical save is a receipt, not a second mutation/audit.
+    IF v_target_schedule_id IS NOT NULL
+       AND v_existing_schedule.date IS NOT DISTINCT FROM p_date
+       AND v_existing_schedule.start_time IS NOT DISTINCT FROM p_start_time
+       AND v_existing_schedule.end_time IS NOT DISTINCT FROM p_end_time
+       AND v_existing_schedule.shift_type IS NOT DISTINCT FROM p_shift_type
+       AND COALESCE(v_existing_schedule.is_available, true) IS NOT DISTINCT FROM COALESCE(p_is_available, true) THEN
+        -- Preserve the departure trigger's availability denial even when no UPDATE runs.
+        IF COALESCE(p_is_available, true) AND EXISTS (
+            SELECT 1 FROM public.doctors d JOIN public.profiles p ON p.id = d.profile_id
+            WHERE d.id = p_doctor_id AND p.staff_departed_at IS NOT NULL
+        ) THEN RAISE EXCEPTION 'STAFF_DEPARTED'; END IF;
+        RETURN to_jsonb(v_existing_schedule);
+    END IF;
+
     IF v_target_schedule_id IS NOT NULL THEN
         UPDATE public.doctor_schedules
         SET date = p_date,
@@ -7238,6 +7563,114 @@ BEGIN
     RETURN to_jsonb(v_schedule);
 END;
 $$;
+
+-- Checked entry point: lock/compare the original reviewed state, then delegate to the
+-- existing canonical writer. This candidate deliberately grants no new EXECUTE authority.
+CREATE OR REPLACE FUNCTION public.upsert_doctor_schedule_checked(
+    p_doctor_id UUID,
+    p_date DATE,
+    p_start_time TIME,
+    p_end_time TIME,
+    p_shift_type TEXT,
+    p_is_available BOOLEAN,
+    p_schedule_id UUID,
+    p_expected_revision JSONB
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_actor_id UUID := auth.uid();
+    v_actor_role TEXT;
+    v_actor_org_id UUID;
+    v_doctor_org_id UUID;
+    v_is_service_role BOOLEAN := COALESCE(COALESCE(NULLIF(current_setting('request.jwt.claims', true), ''), '{}')::JSONB->>'role', '') = 'service_role';
+    v_current public.doctor_schedules%ROWTYPE;
+    v_expected public.doctor_schedules%ROWTYPE;
+    v_exists BOOLEAN;
+    v_identical BOOLEAN;
+BEGIN
+    -- Same lock order as the canonical upsert, including natural-key creation.
+    SELECT hospital.organization_id INTO v_doctor_org_id
+    FROM public.doctors doctor
+    JOIN public.hospitals hospital ON hospital.id = doctor.hospital_id
+    WHERE doctor.id = p_doctor_id
+    FOR UPDATE OF doctor;
+
+    IF NOT FOUND THEN RAISE EXCEPTION 'Doctor not found'; END IF;
+    IF NOT v_is_service_role THEN
+        SELECT profile.role, profile.organization_id INTO v_actor_role, v_actor_org_id
+        FROM public.profiles profile WHERE profile.id = v_actor_id;
+        IF v_actor_id IS NULL OR NOT COALESCE(
+            v_actor_role = 'admin' OR (
+                v_actor_role = 'org_admin' AND v_actor_org_id IS NOT NULL
+                AND v_actor_org_id = v_doctor_org_id
+            ), false
+        ) THEN
+            RAISE EXCEPTION 'Unauthorized: doctor outside schedule scope';
+        END IF;
+    END IF;
+
+    IF p_schedule_id IS NULL THEN
+        IF p_expected_revision IS DISTINCT FROM '{}'::JSONB THEN
+            RAISE EXCEPTION 'SCHEDULE_REFRESH_REQUIRED: creation must expect a new shift';
+        END IF;
+        SELECT schedule.* INTO v_current
+        FROM public.doctor_schedules schedule
+        WHERE schedule.doctor_id = p_doctor_id AND schedule.date = p_date
+          AND schedule.start_time = p_start_time AND schedule.end_time = p_end_time
+        FOR UPDATE;
+        v_exists := FOUND;
+    ELSE
+        IF jsonb_typeof(p_expected_revision) IS DISTINCT FROM 'object'
+           OR NOT (p_expected_revision ?& ARRAY['updated_at','date','start_time','end_time','shift_type','is_available'])
+        THEN RAISE EXCEPTION 'SCHEDULE_REFRESH_REQUIRED: reopen the shift'; END IF;
+        v_expected := jsonb_populate_record(NULL::public.doctor_schedules, p_expected_revision);
+        IF v_expected.updated_at IS NULL OR v_expected.date IS NULL
+           OR v_expected.start_time IS NULL OR v_expected.end_time IS NULL
+           OR v_expected.shift_type IS NULL OR v_expected.is_available IS NULL
+        THEN RAISE EXCEPTION 'SCHEDULE_REFRESH_REQUIRED: reopen the shift'; END IF;
+        SELECT schedule.* INTO v_current
+        FROM public.doctor_schedules schedule
+        WHERE schedule.id = p_schedule_id FOR UPDATE;
+        v_exists := FOUND;
+        IF NOT v_exists THEN RAISE EXCEPTION 'Schedule not found'; END IF;
+        IF v_current.doctor_id IS DISTINCT FROM p_doctor_id THEN
+            RAISE EXCEPTION 'A schedule cannot be moved to another doctor';
+        END IF;
+    END IF;
+
+    IF v_exists THEN
+        v_identical := v_current.date IS NOT DISTINCT FROM p_date
+           AND v_current.start_time IS NOT DISTINCT FROM p_start_time
+           AND v_current.end_time IS NOT DISTINCT FROM p_end_time
+           AND v_current.shift_type IS NOT DISTINCT FROM p_shift_type
+           AND COALESCE(v_current.is_available, true) IS NOT DISTINCT FROM COALESCE(p_is_available, true);
+        -- A lost response replay can return the same receipt. Otherwise an edit
+        -- must compare both the exact timestamp and original values while locked.
+        IF NOT v_identical AND (
+            p_schedule_id IS NULL
+            OR v_current.updated_at IS DISTINCT FROM v_expected.updated_at
+            OR v_current.date IS DISTINCT FROM v_expected.date
+            OR v_current.start_time IS DISTINCT FROM v_expected.start_time
+            OR v_current.end_time IS DISTINCT FROM v_expected.end_time
+            OR v_current.shift_type IS DISTINCT FROM v_expected.shift_type
+            OR COALESCE(v_current.is_available, true) IS DISTINCT FROM v_expected.is_available
+        ) THEN
+            RAISE EXCEPTION 'SCHEDULE_REFRESH_REQUIRED: shift changed; reopen and review it';
+        END IF;
+    END IF;
+
+    RETURN public.upsert_doctor_schedule(p_doctor_id, p_date, p_start_time,
+        p_end_time, p_shift_type, p_is_available, p_schedule_id);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.upsert_doctor_schedule_checked(UUID, DATE, TIME, TIME, TEXT, BOOLEAN, UUID, JSONB) FROM PUBLIC, anon, authenticated, service_role;
+-- Authenticated-only grant matches separately verified rehearsal; server scope checks remain.
+GRANT EXECUTE ON FUNCTION public.upsert_doctor_schedule_checked(UUID, DATE, TIME, TIME, TEXT, BOOLEAN, UUID, JSONB) TO authenticated;
 
 CREATE OR REPLACE FUNCTION public.delete_doctor_schedule(p_schedule_id UUID)
 RETURNS BOOLEAN
@@ -8776,6 +9209,7 @@ BEGIN
     RETURN jsonb_build_object(
         'profile', to_jsonb(v_profile),
         'profileSource', 'backend_profile',
+        'capabilities', jsonb_build_object('bedCapacityReview','bed-capacity-review-v1','initialBedInventory','initial-bed-inventory-v1'),
         'organizationScope', jsonb_build_object(
             'organizationId', CASE WHEN v_scope_state = 'ready' THEN v_org.id ELSE NULL END,
             'organizationDisplayId', CASE WHEN v_scope_state = 'ready' THEN v_org.display_id ELSE NULL END,
@@ -9578,28 +10012,110 @@ BEGIN
         RAISE EXCEPTION 'EVIDENCE_NOT_FOUND';
     END IF;
 
-    UPDATE public.organization_verification_documents
-    SET review_status = v_status,
-        reviewed_at = NOW(),
-        reviewed_by = v_actor_id,
-        rejection_reason = CASE
-            WHEN v_status IN ('rejected', 'changes_requested') THEN v_note
-            ELSE NULL
-        END
-    WHERE id = p_document_id
-    RETURNING * INTO v_document;
+    -- Matching same-reviewer committed decision: preserve review revision and note.
+    IF NOT COALESCE((
+        v_document.review_status = v_status
+        AND v_document.reviewed_by = v_actor_id
+        AND v_document.reviewed_at IS NOT NULL
+        AND v_document.rejection_reason IS NOT DISTINCT FROM
+            (CASE WHEN v_status IN ('rejected', 'changes_requested') THEN v_note ELSE NULL END)
+    ), false) THEN
+        UPDATE public.organization_verification_documents
+        SET review_status = v_status,
+            reviewed_at = NOW(),
+            reviewed_by = v_actor_id,
+            rejection_reason = CASE
+                WHEN v_status IN ('rejected', 'changes_requested') THEN v_note
+                ELSE NULL
+            END
+        WHERE id = p_document_id
+        RETURNING * INTO v_document;
+    END IF;
 
     RETURN jsonb_build_object(
         'success', true,
         'documentId', v_document.id,
         'organizationId', v_document.organization_id,
         'facilityClaimId', v_document.facility_claim_id,
+        'facilityId', v_document.facility_id,
+        'rejectionReason', v_document.rejection_reason,
         'status', v_document.review_status,
         'reviewedAt', v_document.reviewed_at,
         'reviewedBy', v_document.reviewed_by
     );
 END;
 $$;
+
+-- LOCAL W12 candidate: only exact reviewed evidence state may be mutated.
+CREATE OR REPLACE FUNCTION public.review_organization_verification_document_checked(
+    p_document_id UUID,
+    p_decision TEXT,
+    p_note TEXT,
+    p_expected_revision JSONB
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_actor_id UUID := auth.uid();
+    v_document public.organization_verification_documents%ROWTYPE;
+    v_expected public.organization_verification_documents%ROWTYPE;
+    v_status TEXT := CASE LOWER(BTRIM(COALESCE(p_decision, '')))
+        WHEN 'accept' THEN 'accepted'
+        WHEN 'approve' THEN 'accepted'
+        WHEN 'reject' THEN 'rejected'
+        WHEN 'request_changes' THEN 'changes_requested'
+        ELSE NULL END;
+    v_note TEXT := NULLIF(BTRIM(COALESCE(p_note, '')), '');
+BEGIN
+    IF v_actor_id IS NULL OR NOT public.p_is_admin() THEN
+        RAISE EXCEPTION 'PLATFORM_ADMIN_REQUIRED';
+    END IF;
+    IF jsonb_typeof(p_expected_revision) IS DISTINCT FROM 'object'
+       OR NOT (p_expected_revision ?& ARRAY['id','organization_id','facility_id','facility_claim_id','review_status','reviewed_at','reviewed_by','rejection_reason'])
+    THEN
+        RAISE EXCEPTION 'EVIDENCE_REVIEW_REFRESH_REQUIRED: reopen evidence review';
+    END IF;
+    v_expected := jsonb_populate_record(NULL::public.organization_verification_documents, p_expected_revision);
+    IF v_expected.id IS DISTINCT FROM p_document_id OR v_expected.organization_id IS NULL
+       OR v_expected.review_status IS NULL THEN
+        RAISE EXCEPTION 'EVIDENCE_REVIEW_REFRESH_REQUIRED: reopen evidence review';
+    END IF;
+    SELECT * INTO v_document FROM public.organization_verification_documents WHERE id = p_document_id FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'EVIDENCE_NOT_FOUND'; END IF;
+
+    -- Identity/scope is never bypassed, including matching status retries.
+    IF v_document.organization_id IS DISTINCT FROM v_expected.organization_id
+       OR v_document.facility_id IS DISTINCT FROM v_expected.facility_id
+       OR v_document.facility_claim_id IS DISTINCT FROM v_expected.facility_claim_id
+    THEN
+        RAISE EXCEPTION 'EVIDENCE_REVIEW_REFRESH_REQUIRED: evidence scope changed';
+    END IF;
+
+    IF (
+        v_document.review_status IS DISTINCT FROM v_expected.review_status
+        OR v_document.reviewed_at IS DISTINCT FROM v_expected.reviewed_at
+        OR v_document.reviewed_by IS DISTINCT FROM v_expected.reviewed_by
+        OR v_document.rejection_reason IS DISTINCT FROM v_expected.rejection_reason
+    ) AND NOT COALESCE((
+        v_document.review_status = v_status AND v_document.reviewed_by = v_actor_id
+        AND v_document.reviewed_at IS NOT NULL
+        AND v_document.rejection_reason IS NOT DISTINCT FROM
+            (CASE WHEN v_status IN ('rejected','changes_requested') THEN v_note ELSE NULL END)
+    ), false) THEN
+        RAISE EXCEPTION 'EVIDENCE_REVIEW_REFRESH_REQUIRED: review changed; reopen and review it';
+    END IF;
+    -- Canonical writer validates every decision and note, including matching receipts.
+    RETURN public.review_organization_verification_document(p_document_id, p_decision, p_note);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.review_organization_verification_document_checked(UUID, TEXT, TEXT, JSONB) FROM PUBLIC, anon, authenticated, service_role;
+-- Authenticated-only grant matches separately verified rehearsal; server scope checks remain.
+GRANT EXECUTE ON FUNCTION public.review_organization_verification_document_checked(UUID, TEXT, TEXT, JSONB) TO authenticated;
+
 
 CREATE OR REPLACE FUNCTION public.review_console_facility_claim(
     p_claim_id UUID,
@@ -9780,17 +10296,29 @@ BEGIN
         END IF;
     END IF;
 
-    UPDATE public.organizations
-    SET verification_status = v_status,
-        verified_at = CASE WHEN v_status = 'verified' THEN NOW() ELSE NULL END,
-        verified_by = CASE WHEN v_status = 'verified' THEN v_actor_id ELSE NULL END,
-        rejection_reason = CASE
-            WHEN v_status IN ('rejected', 'changes_requested') THEN v_note
-            ELSE NULL
-        END,
-        updated_at = NOW()
-    WHERE id = p_organization_id
-    RETURNING * INTO v_org;
+    -- A matching committed semantic state is read back without moving its revision.
+    -- Approval is attributable only when the existing verifier is this actor.
+    IF NOT COALESCE((
+        v_org.verification_status = v_status AND (
+            (v_status = 'verified' AND v_org.verified_by = v_actor_id
+             AND v_org.verified_at IS NOT NULL AND v_org.rejection_reason IS NULL)
+            OR (v_status IN ('rejected', 'changes_requested')
+                AND v_org.verified_at IS NULL AND v_org.verified_by IS NULL
+                AND v_org.rejection_reason IS NOT DISTINCT FROM v_note)
+        )
+    ), false) THEN
+        UPDATE public.organizations
+        SET verification_status = v_status,
+            verified_at = CASE WHEN v_status = 'verified' THEN NOW() ELSE NULL END,
+            verified_by = CASE WHEN v_status = 'verified' THEN v_actor_id ELSE NULL END,
+            rejection_reason = CASE
+                WHEN v_status IN ('rejected', 'changes_requested') THEN v_note
+                ELSE NULL
+            END,
+            updated_at = NOW()
+        WHERE id = p_organization_id
+        RETURNING * INTO v_org;
+    END IF;
 
     SELECT
         COUNT(*)::INTEGER,
@@ -9805,11 +10333,72 @@ BEGIN
         'status', v_org.verification_status,
         'verifiedAt', v_org.verified_at,
         'verifiedBy', v_org.verified_by,
+        'updatedAt', v_org.updated_at,
+        'rejectionReason', v_org.rejection_reason,
         'facilityCount', v_facility_count,
         'dispatchReadyFacilityCount', v_dispatch_ready_count
     );
 END;
 $$;
+
+-- LOCAL W11 candidate: explicit original review state; no new EXECUTE grants.
+CREATE OR REPLACE FUNCTION public.review_console_organization_checked(
+    p_organization_id UUID,
+    p_decision TEXT,
+    p_note TEXT,
+    p_expected_revision JSONB
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_actor_id UUID := auth.uid();
+    v_org public.organizations%ROWTYPE;
+    v_expected public.organizations%ROWTYPE;
+BEGIN
+    IF v_actor_id IS NULL OR NOT public.p_is_admin() THEN
+        RAISE EXCEPTION 'PLATFORM_ADMIN_REQUIRED';
+    END IF;
+    IF jsonb_typeof(p_expected_revision) IS DISTINCT FROM 'object'
+       OR NOT (p_expected_revision ?& ARRAY['id','updated_at','verification_status','verified_at','verified_by','rejection_reason'])
+    THEN
+        RAISE EXCEPTION 'ORGANIZATION_REVIEW_REFRESH_REQUIRED: reopen review';
+    END IF;
+    v_expected := jsonb_populate_record(NULL::public.organizations, p_expected_revision);
+    IF v_expected.id IS DISTINCT FROM p_organization_id OR v_expected.updated_at IS NULL
+       OR v_expected.verification_status IS NULL THEN
+        RAISE EXCEPTION 'ORGANIZATION_REVIEW_REFRESH_REQUIRED: reopen review';
+    END IF;
+
+    SELECT * INTO v_org FROM public.organizations WHERE id = p_organization_id FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'ORGANIZATION_NOT_FOUND'; END IF;
+
+    IF (
+        v_org.updated_at IS DISTINCT FROM v_expected.updated_at
+        OR v_org.verification_status IS DISTINCT FROM v_expected.verification_status
+        OR v_org.verified_at IS DISTINCT FROM v_expected.verified_at
+        OR v_org.verified_by IS DISTINCT FROM v_expected.verified_by
+        OR v_org.rejection_reason IS DISTINCT FROM v_expected.rejection_reason
+    ) AND NOT COALESCE((
+        LOWER(BTRIM(COALESCE(p_decision, ''))) = 'approve'
+        AND v_org.verification_status = 'verified' AND v_org.verified_by = v_actor_id
+        AND v_org.verified_at IS NOT NULL AND v_org.rejection_reason IS NULL
+    ), false) THEN
+        RAISE EXCEPTION 'ORGANIZATION_REVIEW_REFRESH_REQUIRED: review changed; reopen and review it';
+    END IF;
+    -- Every path delegates to the existing authority, including validation and gates.
+    -- Negative decisions have no durable reviewer identity: stale negative replay is
+    -- deliberately denied, even when the current status/note appears identical.
+    RETURN public.review_console_organization(p_organization_id, p_decision, p_note);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.review_console_organization_checked(UUID, TEXT, TEXT, JSONB) FROM PUBLIC, anon, authenticated, service_role;
+-- Authenticated-only grant matches separately verified rehearsal; server scope checks remain.
+GRANT EXECUTE ON FUNCTION public.review_console_organization_checked(UUID, TEXT, TEXT, JSONB) TO authenticated;
+
 
 CREATE OR REPLACE FUNCTION public.complete_console_user_invitation(
     p_target_user_id UUID,
@@ -11179,6 +11768,7 @@ DECLARE
     v_facility public.hospitals%ROWTYPE;
     v_org public.organizations%ROWTYPE;
     v_prelock_facility uuid;
+    v_identical_initial boolean := false;
 BEGIN
     IF v_actor_id IS NULL OR NOT public.p_is_admin() THEN
         RAISE EXCEPTION 'PLATFORM_ADMIN_REQUIRED';
@@ -11233,6 +11823,16 @@ BEGIN
         'organizationVerificationStatus',v_org.verification_status,'facilityVerificationStatus',v_facility.verification_status,
         'facilityDispatchEligible',v_facility.dispatch_eligible);
     END IF;
+    -- Only the initial-claim lane changes. Existing additional terminal guard
+    -- remains above and unchanged; never infer ownership from a claim status alone.
+    v_identical_initial := COALESCE((
+      v_claim.additional_facility_claim IS FALSE
+      AND v_claim.status = v_status AND v_claim.reviewed_by = v_actor_id
+      AND v_claim.reviewed_at IS NOT NULL AND v_claim.review_note IS NOT DISTINCT FROM v_note
+      AND (v_status <> 'approved' OR (v_facility.organization_id = v_claim.organization_id
+                                   AND v_facility.org_admin_id IS NOT NULL))
+    ), false);
+
     IF v_status = 'approved' THEN
         IF v_org.verification_status = 'rejected' THEN
             RAISE EXCEPTION 'ORGANIZATION_REJECTED';
@@ -11267,21 +11867,23 @@ BEGIN
               verified=false,verification_status='pending',status='offline',
               emergency_eligible=false,booking_eligible=false,dispatch_eligible=false,updated_at=now()
             WHERE id=v_claim.facility_id RETURNING * INTO v_facility;
-        ELSE
+        ELSIF NOT v_identical_initial THEN
             UPDATE public.hospitals SET organization_id=v_claim.organization_id,
               org_admin_id=COALESCE(org_admin_id,v_claim.submitted_by),updated_at=now()
             WHERE id=v_claim.facility_id RETURNING * INTO v_facility;
         END IF;
     END IF;
 
-    UPDATE public.organization_facility_claims
-    SET status = v_status,
-        review_note = v_note,
-        reviewed_at = NOW(),
-        reviewed_by = v_actor_id,
-        updated_at = NOW()
-    WHERE id = p_claim_id
-    RETURNING * INTO v_claim;
+    IF NOT v_identical_initial THEN
+        UPDATE public.organization_facility_claims
+        SET status = v_status,
+            review_note = v_note,
+            reviewed_at = NOW(),
+            reviewed_by = v_actor_id,
+            updated_at = NOW()
+        WHERE id = p_claim_id
+        RETURNING * INTO v_claim;
+    END IF;
 
     RETURN jsonb_build_object(
         'success', true,
@@ -11295,9 +11897,94 @@ BEGIN
         'organizationVerificationStatus', v_org.verification_status,
         'facilityVerificationStatus', v_facility.verification_status,
         'facilityDispatchEligible', v_facility.dispatch_eligible
-    );
+    ) || CASE WHEN v_claim.additional_facility_claim IS FALSE THEN
+      jsonb_build_object('reviewedAt',v_claim.reviewed_at,'reviewedBy',v_claim.reviewed_by,
+                         'reviewNote',v_claim.review_note,'updatedAt',v_claim.updated_at)
+      ELSE '{}'::jsonb END;
 END;
 $function$;
+
+-- LOCAL W13, initial claims only. Keep the canonical December lock order:
+-- shared hospital advisory -> claim -> organization -> hospital.
+CREATE OR REPLACE FUNCTION public.review_initial_facility_claim_checked(
+    p_claim_id UUID,
+    p_decision TEXT,
+    p_note TEXT,
+    p_expected_revision JSONB
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_actor_id UUID := auth.uid();
+    v_status TEXT := CASE LOWER(BTRIM(COALESCE(p_decision,'')))
+      WHEN 'approve' THEN 'approved' WHEN 'reject' THEN 'rejected'
+      WHEN 'request_changes' THEN 'changes_requested' ELSE NULL END;
+    v_note TEXT := NULLIF(BTRIM(COALESCE(p_note,'')), '');
+    v_expected public.organization_facility_claims%ROWTYPE;
+    v_claim public.organization_facility_claims%ROWTYPE;
+    v_facility public.hospitals%ROWTYPE;
+    v_org public.organizations%ROWTYPE;
+    v_prelock_facility uuid;
+BEGIN
+    IF v_actor_id IS NULL OR NOT public.p_is_admin() THEN
+        RAISE EXCEPTION 'PLATFORM_ADMIN_REQUIRED';
+    END IF;
+    IF jsonb_typeof(p_expected_revision) IS DISTINCT FROM 'object'
+       OR NOT (p_expected_revision ?& ARRAY['id','organization_id','facility_id','submitted_by','additional_facility_claim',
+          'status','claim_note','review_note','reviewed_at','reviewed_by','updated_at'])
+    THEN RAISE EXCEPTION 'CLAIM_REVIEW_REFRESH_REQUIRED: reopen claim review'; END IF;
+    v_expected := jsonb_populate_record(NULL::public.organization_facility_claims, p_expected_revision);
+    IF v_expected.id IS DISTINCT FROM p_claim_id OR v_expected.organization_id IS NULL
+       OR v_expected.facility_id IS NULL OR v_expected.submitted_by IS NULL
+       OR v_expected.additional_facility_claim IS DISTINCT FROM false
+       OR v_expected.status IS NULL OR v_expected.updated_at IS NULL
+    THEN RAISE EXCEPTION 'CLAIM_REVIEW_REFRESH_REQUIRED: reopen initial claim review'; END IF;
+
+    SELECT facility_id INTO v_prelock_facility FROM public.organization_facility_claims WHERE id=p_claim_id;
+    IF v_prelock_facility IS NULL THEN RAISE EXCEPTION 'FACILITY_CLAIM_NOT_FOUND'; END IF;
+    IF v_prelock_facility IS DISTINCT FROM v_expected.facility_id THEN
+        RAISE EXCEPTION 'CLAIM_REVIEW_REFRESH_REQUIRED: claim scope changed';
+    END IF;
+    PERFORM public._retirement_lock_hospitals(ARRAY[v_prelock_facility]);
+    SELECT * INTO v_claim FROM public.organization_facility_claims WHERE id=p_claim_id FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'FACILITY_CLAIM_NOT_FOUND'; END IF;
+    IF v_claim.additional_facility_claim IS DISTINCT FROM false
+       OR v_claim.facility_id IS DISTINCT FROM v_prelock_facility
+       OR v_claim.organization_id IS DISTINCT FROM v_expected.organization_id
+       OR v_claim.submitted_by IS DISTINCT FROM v_expected.submitted_by
+    THEN RAISE EXCEPTION 'CLAIM_REVIEW_REFRESH_REQUIRED: claim scope changed'; END IF;
+    SELECT * INTO v_org FROM public.organizations WHERE id=v_claim.organization_id FOR UPDATE;
+    SELECT * INTO v_facility FROM public.hospitals WHERE id=v_claim.facility_id FOR UPDATE;
+    IF v_claim.claim_note IS DISTINCT FROM v_expected.claim_note THEN
+        RAISE EXCEPTION 'CLAIM_REVIEW_REFRESH_REQUIRED: applicant context changed';
+    END IF;
+    IF (
+      v_claim.status IS DISTINCT FROM v_expected.status
+      OR v_claim.review_note IS DISTINCT FROM v_expected.review_note
+      OR v_claim.reviewed_at IS DISTINCT FROM v_expected.reviewed_at
+      OR v_claim.reviewed_by IS DISTINCT FROM v_expected.reviewed_by
+      OR v_claim.updated_at IS DISTINCT FROM v_expected.updated_at
+    ) AND NOT COALESCE((
+      v_claim.status = v_status AND v_claim.reviewed_by = v_actor_id
+      AND v_claim.reviewed_at IS NOT NULL AND v_claim.review_note IS NOT DISTINCT FROM v_note
+      AND (v_status <> 'approved' OR (v_facility.organization_id = v_claim.organization_id
+                                    AND v_facility.org_admin_id IS NOT NULL))
+    ), false) THEN
+      RAISE EXCEPTION 'CLAIM_REVIEW_REFRESH_REQUIRED: review changed; reopen claim';
+    END IF;
+    -- Re-entrant same-transaction locks; delegate to existing writer, including
+    -- retirement, accepted evidence, ownership, and readiness checks.
+    RETURN public.review_console_facility_claim(p_claim_id,p_decision,p_note);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.review_initial_facility_claim_checked(UUID,TEXT,TEXT,JSONB) FROM PUBLIC,anon,authenticated,service_role;
+-- Authenticated-only grant matches separately verified rehearsal; server scope checks remain.
+GRANT EXECUTE ON FUNCTION public.review_initial_facility_claim_checked(UUID,TEXT,TEXT,JSONB) TO authenticated;
+
 
 
 DO $grants$ DECLARE n text; BEGIN
@@ -11987,3 +12674,204 @@ CREATE TRIGGER guard_departure_assignment BEFORE INSERT OR UPDATE ON public.ambu
 FOR EACH ROW EXECUTE FUNCTION public.guard_departed_staff_assignment();
 
 -- END SCOPED STAFF DEPARTURE
+-- BEGIN SCOPED DOCTOR AVAILABILITY (W06)
+-- New, scoped command; no changes to existing functions, tables or grants.
+CREATE OR REPLACE FUNCTION public.set_doctor_availability(
+    p_doctor_id UUID, p_status TEXT, p_expected_updated_at TIMESTAMPTZ
+)
+RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+DECLARE
+    v_actor public.profiles%ROWTYPE;
+    v_profile public.profiles%ROWTYPE;
+    v_doctor public.doctors%ROWTYPE;
+    v_hospital public.hospitals%ROWTYPE;
+    v_profile_id UUID;
+    v_before TEXT;
+BEGIN
+    IF p_status IS NULL OR p_status NOT IN ('available','on_call','off_duty') THEN
+        RAISE EXCEPTION 'DOCTOR_AVAILABILITY_INVALID_STATE' USING ERRCODE='22023';
+    END IF;
+    SELECT * INTO v_actor FROM public.profiles WHERE id=auth.uid() FOR SHARE NOWAIT;
+    IF NOT FOUND OR COALESCE(v_actor.role,'') NOT IN ('admin','org_admin')
+        OR v_actor.staff_departed_at IS NOT NULL
+        OR (v_actor.role='org_admin' AND (v_actor.organization_id IS NULL OR v_actor.onboarding_status IS DISTINCT FROM 'complete')) THEN
+        RAISE EXCEPTION 'DOCTOR_AVAILABILITY_NOT_AUTHORIZED' USING ERRCODE='42501';
+    END IF;
+    SELECT d.profile_id INTO v_profile_id FROM public.doctors d
+    JOIN public.hospitals h ON h.id=d.hospital_id
+    WHERE d.id=p_doctor_id AND (v_actor.role='admin' OR h.organization_id=v_actor.organization_id);
+    IF NOT FOUND OR v_profile_id IS NULL THEN
+        RAISE EXCEPTION 'DOCTOR_AVAILABILITY_LINK_REQUIRED' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO v_profile FROM public.profiles WHERE id=v_profile_id FOR SHARE NOWAIT;
+    IF NOT FOUND OR v_profile.role IS DISTINCT FROM 'provider'
+        OR v_profile.provider_type IS DISTINCT FROM 'doctor' OR v_profile.staff_departed_at IS NOT NULL
+        OR v_profile.onboarding_status IS DISTINCT FROM 'complete' OR v_profile.bvn_verified IS NOT TRUE
+        OR NOT EXISTS (SELECT 1 FROM auth.users u WHERE u.id=v_profile.id AND u.email_confirmed_at IS NOT NULL) THEN
+        RAISE EXCEPTION 'DOCTOR_AVAILABILITY_APPROVAL_REQUIRED' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO v_doctor FROM public.doctors WHERE id=p_doctor_id FOR UPDATE NOWAIT;
+    IF NOT FOUND OR v_doctor.profile_id IS DISTINCT FROM v_profile.id THEN
+        RAISE EXCEPTION 'DOCTOR_AVAILABILITY_LINK_REQUIRED' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO v_hospital FROM public.hospitals WHERE id=v_doctor.hospital_id FOR SHARE NOWAIT;
+    IF NOT FOUND OR v_hospital.organization_id IS NULL OR v_profile.organization_id IS DISTINCT FROM v_hospital.organization_id
+        OR (v_actor.role='org_admin' AND v_actor.organization_id IS DISTINCT FROM v_hospital.organization_id) THEN
+        RAISE EXCEPTION 'DOCTOR_AVAILABILITY_NOT_AUTHORIZED' USING ERRCODE='42501';
+    END IF;
+    IF p_expected_updated_at IS NULL OR v_doctor.updated_at IS DISTINCT FROM p_expected_updated_at THEN
+        RAISE EXCEPTION 'DOCTOR_AVAILABILITY_REFRESH_REQUIRED' USING ERRCODE='40001';
+    END IF;
+    IF v_doctor.status='busy' THEN
+        RAISE EXCEPTION 'DOCTOR_AVAILABILITY_ACTIVE_CARE' USING ERRCODE='23514';
+    END IF;
+    -- Routine availability never initiates a clinical handoff. Keep existing
+    -- failover for real unavailability; avoid firing that path from this UI.
+    IF p_status='off_duty' AND (
+        COALESCE(v_doctor.current_patients,0)>0
+        OR EXISTS (SELECT 1 FROM public.emergency_requests e WHERE e.assigned_doctor_id=p_doctor_id AND public.canonicalize_emergency_status(e.status,e.status) NOT IN ('completed','cancelled','payment_declined'))
+        OR EXISTS (SELECT 1 FROM public.emergency_doctor_assignments a WHERE a.doctor_id=p_doctor_id AND a.status IN ('assigned','accepted'))
+        OR EXISTS (SELECT 1 FROM public.visits v WHERE v.doctor_id=p_doctor_id AND v.status IN ('upcoming','in_progress'))
+    ) THEN
+        RAISE EXCEPTION 'DOCTOR_AVAILABILITY_ACTIVE_CARE' USING ERRCODE='23514';
+    END IF;
+    IF p_status IN ('available','on_call') THEN
+        PERFORM 1 FROM public.organizations o
+        WHERE o.id=v_hospital.organization_id AND o.is_active IS TRUE AND o.verification_status='verified'
+        FOR SHARE NOWAIT;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'DOCTOR_AVAILABILITY_FACILITY_NOT_READY' USING ERRCODE='23514';
+        END IF;
+        IF v_hospital.verified IS NOT TRUE OR COALESCE(v_hospital.verification_status,'') NOT IN ('verified','partner')
+            OR COALESCE(v_hospital.provider_type,'') NOT IN ('hospital','clinic')
+            OR COALESCE(v_hospital.status,'') NOT IN ('available','busy','full')
+            OR v_hospital.retired_at IS NOT NULL OR v_hospital.management_activation_pending IS TRUE THEN
+            RAISE EXCEPTION 'DOCTOR_AVAILABILITY_FACILITY_NOT_READY' USING ERRCODE='23514';
+        END IF;
+        IF COALESCE(v_doctor.current_patients,0)>=GREATEST(COALESCE(NULLIF(v_doctor.max_patients,0),1),1) THEN
+            RAISE EXCEPTION 'DOCTOR_AVAILABILITY_ACTIVE_CARE' USING ERRCODE='23514';
+        END IF;
+    END IF;
+    IF (v_doctor.status, v_doctor.is_available, v_doctor.is_on_call)
+        IS DISTINCT FROM (p_status,p_status<>'off_duty',p_status='on_call') THEN
+        v_before:=v_doctor.status;
+        UPDATE public.doctors SET status=p_status,is_available=(p_status<>'off_duty'),is_on_call=(p_status='on_call'),updated_at=clock_timestamp()
+        WHERE id=p_doctor_id RETURNING * INTO v_doctor;
+        INSERT INTO public.admin_audit_log(admin_id,action,details)
+        VALUES(v_actor.id,'doctor_availability_changed',jsonb_build_object('doctor_id',v_doctor.id,'profile_id',v_profile.id,'organization_id',v_hospital.organization_id,'previous_status',v_before,'status',p_status));
+    END IF;
+    RETURN jsonb_build_object('id',v_doctor.id,'status',v_doctor.status,'is_available',v_doctor.is_available,'is_on_call',v_doctor.is_on_call,'updated_at',v_doctor.updated_at);
+END;
+$$;
+REVOKE ALL ON FUNCTION public.set_doctor_availability(UUID,TEXT,TIMESTAMPTZ) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.set_doctor_availability(UUID,TEXT,TIMESTAMPTZ) TO authenticated;
+-- END SCOPED DOCTOR AVAILABILITY (W06)
+
+-- BEGIN W07 SCOPED DRIVER DUTY RELEASE (LOCAL CANDIDATE)
+-- New localized idle driver duty release. No existing receiver or grants modified.
+CREATE OR REPLACE FUNCTION public.end_ambulance_driver_duty(
+  p_ambulance_id UUID, p_staffing_id UUID, p_responder_id UUID,
+  p_expected_updated_at TIMESTAMPTZ
+)
+RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE
+  v_actor public.profiles%ROWTYPE;
+  v_unit public.ambulances%ROWTYPE;
+  v_staff public.ambulance_staff_assignments%ROWTYPE;
+  v_driver public.profiles%ROWTYPE;
+  v_station_org UUID;
+  v_org UUID;
+  v_at TIMESTAMPTZ;
+BEGIN
+  IF auth.uid() IS NULL OR p_ambulance_id IS NULL OR p_staffing_id IS NULL
+    OR p_responder_id IS NULL OR p_expected_updated_at IS NULL THEN
+    RAISE EXCEPTION 'DRIVER_DUTY_NOT_AUTHORIZED' USING ERRCODE='42501';
+  END IF;
+  IF current_setting('transaction_isolation')<>'read committed' THEN
+    RAISE EXCEPTION 'DRIVER_DUTY_REFRESH_REQUIRED' USING ERRCODE='40001';
+  END IF;
+  -- Same actor/unit/profile/staffing locking convention as retirement/staffing.
+  SELECT * INTO v_actor FROM public.profiles WHERE id=auth.uid() FOR SHARE NOWAIT;
+  IF NOT FOUND OR COALESCE(v_actor.role,'') NOT IN ('admin','org_admin')
+    OR v_actor.staff_departed_at IS NOT NULL
+    OR (v_actor.role='org_admin' AND (v_actor.organization_id IS NULL OR v_actor.onboarding_status IS DISTINCT FROM 'complete')) THEN
+    RAISE EXCEPTION 'DRIVER_DUTY_NOT_AUTHORIZED' USING ERRCODE='42501';
+  END IF;
+  SELECT * INTO v_unit FROM public.ambulances WHERE id=p_ambulance_id FOR UPDATE NOWAIT;
+  IF NOT FOUND THEN RAISE EXCEPTION 'DRIVER_DUTY_NOT_AUTHORIZED' USING ERRCODE='42501'; END IF;
+  IF v_unit.hospital_id IS NOT NULL THEN
+    SELECT organization_id INTO v_station_org FROM public.hospitals WHERE id=v_unit.hospital_id FOR SHARE NOWAIT;
+    IF NOT FOUND OR (v_unit.organization_id IS NOT NULL AND v_unit.organization_id IS DISTINCT FROM v_station_org) THEN
+      RAISE EXCEPTION 'DRIVER_DUTY_SCOPE_CONFLICT' USING ERRCODE='42501';
+    END IF;
+  END IF;
+  v_org:=COALESCE(v_unit.organization_id,v_station_org);
+  IF v_org IS NULL OR (v_actor.role='org_admin' AND v_actor.organization_id IS DISTINCT FROM v_org) THEN
+    RAISE EXCEPTION 'DRIVER_DUTY_NOT_AUTHORIZED' USING ERRCODE='42501';
+  END IF;
+  PERFORM 1 FROM public.organizations WHERE id=v_org AND
+    (v_actor.role='admin' OR (is_active IS TRUE AND verification_status='verified')) FOR SHARE NOWAIT;
+  IF NOT FOUND THEN RAISE EXCEPTION 'DRIVER_DUTY_NOT_AUTHORIZED' USING ERRCODE='42501'; END IF;
+  IF v_unit.retired_at IS NOT NULL OR v_unit.updated_at IS DISTINCT FROM p_expected_updated_at
+    OR v_unit.profile_id IS DISTINCT FROM p_responder_id THEN
+    RAISE EXCEPTION 'DRIVER_DUTY_REFRESH_REQUIRED' USING ERRCODE='40001';
+  END IF;
+  SELECT * INTO v_driver FROM public.profiles WHERE id=p_responder_id FOR UPDATE NOWAIT;
+  IF NOT FOUND OR v_driver.organization_id IS DISTINCT FROM v_org
+    OR v_driver.role IS DISTINCT FROM 'provider' OR v_driver.provider_type IS DISTINCT FROM 'driver'
+    OR v_driver.staff_departed_at IS NOT NULL THEN
+    RAISE EXCEPTION 'DRIVER_DUTY_SCOPE_CONFLICT' USING ERRCODE='42501';
+  END IF;
+  SELECT * INTO v_staff FROM public.ambulance_staff_assignments WHERE id=p_staffing_id FOR UPDATE NOWAIT;
+  IF NOT FOUND OR v_staff.ambulance_id IS DISTINCT FROM v_unit.id OR v_staff.responder_id IS DISTINCT FROM v_driver.id
+    OR v_staff.organization_id IS DISTINCT FROM v_org OR v_staff.duty_role IS DISTINCT FROM 'driver'
+    OR v_staff.status IS DISTINCT FROM 'active' OR v_staff.starts_at>=clock_timestamp() THEN
+    RAISE EXCEPTION 'DRIVER_DUTY_REFRESH_REQUIRED' USING ERRCODE='40001';
+  END IF;
+  -- No generic cache fixes. An inconsistent linkage must be reviewed separately.
+  IF (v_driver.assigned_ambulance_id IS NOT NULL AND
+        lower(v_driver.assigned_ambulance_id) IS DISTINCT FROM v_unit.id::text AND
+        v_driver.assigned_ambulance_id IS DISTINCT FROM v_unit.display_id)
+    OR EXISTS(SELECT 1 FROM public.profiles p WHERE p.id<>v_driver.id AND
+      (lower(p.assigned_ambulance_id)=v_unit.id::text OR p.assigned_ambulance_id=v_unit.display_id))
+    OR EXISTS(SELECT 1 FROM public.ambulance_staff_assignments s WHERE s.status='active' AND s.id<>v_staff.id
+      AND (s.ambulance_id=v_unit.id OR s.responder_id=v_driver.id))
+    OR EXISTS(SELECT 1 FROM public.ambulances a WHERE a.id<>v_unit.id AND a.profile_id=v_driver.id) THEN
+    RAISE EXCEPTION 'DRIVER_DUTY_SCOPE_CONFLICT' USING ERRCODE='42501';
+  END IF;
+  -- Concurrent canonical offer and telemetry writers lock the unit and/or
+  -- responder. Under read committed this fresh check observes their state.
+  IF v_unit.current_call IS NOT NULL OR COALESCE(v_unit.status,'') NOT IN ('available','offline','maintenance','pending_approval')
+    OR EXISTS(SELECT 1 FROM public.emergency_requests e WHERE
+      (e.ambulance_id=v_unit.id OR e.responder_id=v_driver.id)
+      AND COALESCE(public.canonicalize_emergency_status(e.status,e.status),'unknown') NOT IN ('completed','cancelled','payment_declined'))
+    OR EXISTS(SELECT 1 FROM public.emergency_responder_assignments e WHERE
+      (e.ambulance_id=v_unit.id OR e.responder_id=v_driver.id)
+      AND e.status IN ('offered','accepted','arrived')) THEN
+    RAISE EXCEPTION 'DRIVER_DUTY_ACTIVE_CARE' USING ERRCODE='23514';
+  END IF;
+  v_at:=clock_timestamp();
+  UPDATE public.ambulance_staff_assignments SET status='ended',
+    ends_at=LEAST(COALESCE(ends_at,v_at),v_at),ended_by=v_actor.id,
+    end_reason='driver_duty_ended',updated_at=v_at
+  WHERE id=v_staff.id RETURNING * INTO v_staff;
+  UPDATE public.profiles SET assigned_ambulance_id=NULL
+  WHERE id=v_driver.id AND (lower(assigned_ambulance_id)=v_unit.id::text OR assigned_ambulance_id=v_unit.display_id);
+  -- Preserve reported vehicle status, identity, historic position and monotonic
+  -- sequence. Idle unit becomes unstaffed and requires newly leased telemetry.
+  -- No current call exists, so this does not invoke the emergency failover path.
+  UPDATE public.ambulances SET profile_id=NULL,location_received_at=NULL,telemetry_lease_expires_at=NULL,updated_at=v_at
+  WHERE id=v_unit.id RETURNING * INTO v_unit;
+  INSERT INTO public.admin_audit_log(admin_id,action,details)
+    VALUES(v_actor.id,'ambulance_driver_duty_ended',jsonb_build_object(
+      'ambulance_id',v_unit.id,'responder_id',v_driver.id,'organization_id',v_org,'staffing_id',v_staff.id,
+      'ended_at',v_staff.ends_at,'status',v_unit.status));
+  RETURN jsonb_build_object('success',true,'ambulance_id',v_unit.id,'responder_id',v_driver.id,
+    'staffing_id',v_staff.id,'organization_id',v_org,'ends_at',v_staff.ends_at,'status',v_unit.status,
+    'updated_at',v_unit.updated_at,'profile_id',v_unit.profile_id,'location_received_at',v_unit.location_received_at,'telemetry_lease_expires_at',v_unit.telemetry_lease_expires_at);
+END $$;
+-- Proposed source grant only. No remote permissions are changed in W07.
+REVOKE ALL ON FUNCTION public.end_ambulance_driver_duty(UUID,UUID,UUID,TIMESTAMPTZ) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.end_ambulance_driver_duty(UUID,UUID,UUID,TIMESTAMPTZ) TO authenticated;
+-- END W07 SCOPED DRIVER DUTY RELEASE

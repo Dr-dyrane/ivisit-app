@@ -139,7 +139,7 @@ Sends a Console invitation and assigns a proved organization-scoped role through
 - Method: `POST`
 - Authentication: platform admin or organization admin required
 - Organization admins: limited to their own organization and provider, viewer, or dispatcher roles
-- Success reflection: email queued, role granted, and organization linked must all be true
+- Success reflection: email queued, role granted, and organization linked must all be true. A lost assignment response is checked once by the exact Auth user returned by this invocation, current actor scope and exact assignment; no repeat send or assignment. If unverified, return review_required with known/unknown queue status and unknown access flags. No cross-request email account discovery or durable retry promise.
 - Redirect boundary: requires `CONSOLE_URL` and targets only `{CONSOLE_URL}/set-password`; it never falls back to the patient-app Auth callback
 
 ## Webhook Functions

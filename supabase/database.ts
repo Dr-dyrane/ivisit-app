@@ -4225,6 +4225,25 @@ export type Database = {
       }
       geomfromewkt: { Args: { "": string }; Returns: unknown }
       get_activity_stats: { Args: { days_back?: number }; Returns: Json }
+      console_users_directory: {
+        Args: {
+          p_organization_id?: string | null
+          p_record_id?: string | null
+          p_roles?: string[] | null
+          p_provider_types?: string[] | null
+          p_verified?: boolean | null
+          p_onboarding_status?: string | null
+          p_search?: string | null
+          p_created_from?: string | null
+          p_created_through?: string | null
+          p_sort_key?: string
+          p_sort_direction?: string
+          p_limit?: number
+          p_offset?: number
+          p_force_empty?: boolean
+        }
+        Returns: Json
+      }
       get_all_auth_users: {
         Args: { p_organization_id?: string }
         Returns: {
@@ -4903,12 +4922,24 @@ export type Database = {
         Args: { p_claim_id: string; p_decision: string; p_note?: string }
         Returns: Json
       }
+      review_initial_facility_claim_checked: {
+        Args: { p_claim_id: string; p_decision: string; p_expected_revision: Json; p_note: string }
+        Returns: Json
+      }
       review_console_organization: {
         Args: { p_decision: string; p_note?: string; p_organization_id: string }
         Returns: Json
       }
+      review_console_organization_checked: {
+        Args: { p_decision: string; p_expected_revision: Json; p_note: string; p_organization_id: string }
+        Returns: Json
+      }
       review_organization_verification_document: {
         Args: { p_decision: string; p_document_id: string; p_note?: string }
+        Returns: Json
+      }
+      review_organization_verification_document_checked: {
+        Args: { p_decision: string; p_document_id: string; p_expected_revision: Json; p_note: string }
         Returns: Json
       }
       search_additional_hospital_candidates: {
@@ -5563,6 +5594,15 @@ export type Database = {
         Args: { geom: unknown; move: number; wrap: number }
         Returns: unknown
       }
+      end_ambulance_driver_duty: {
+        Args: {
+          p_ambulance_id: string
+          p_staffing_id: string
+          p_responder_id: string
+          p_expected_updated_at: string
+        }
+        Returns: Json
+      }
       staff_ambulance_responder: {
         Args: { p_ambulance_id: string; p_responder_id: string }
         Returns: Json
@@ -5636,6 +5676,14 @@ export type Database = {
         }
         Returns: string
       }
+      set_doctor_availability: {
+        Args: {
+          p_doctor_id: string
+          p_status: string
+          p_expected_updated_at: string
+        }
+        Returns: Json
+      }
       upsert_doctor_schedule: {
         Args: {
           p_date: string
@@ -5643,6 +5691,19 @@ export type Database = {
           p_end_time: string
           p_is_available?: boolean
           p_schedule_id?: string
+          p_shift_type: string
+          p_start_time: string
+        }
+        Returns: Json
+      }
+      upsert_doctor_schedule_checked: {
+        Args: {
+          p_date: string
+          p_doctor_id: string
+          p_end_time: string
+          p_expected_revision: Json
+          p_is_available: boolean
+          p_schedule_id: string | null
           p_shift_type: string
           p_start_time: string
         }
