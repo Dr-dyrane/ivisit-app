@@ -1168,6 +1168,24 @@ USING (
 -- Objects become immutable to the submitter once the provisioning RPC links
 -- their path to organization_verification_documents.
 -- BEGIN CONSOLE_ONBOARDING_STORAGE_POLICIES
+CREATE OR REPLACE FUNCTION public.can_write_registration_draft_manifest(p_path text)
+RETURNS boolean LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+    IF auth.uid() IS NULL OR p_path IS DISTINCT FROM 'onboarding/' || auth.uid()::text || '/drafts/current.json'
+       OR current_setting('transaction_isolation') <> 'read committed' THEN RETURN false; END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended(auth.uid()::text,0));
+    RETURN EXISTS (SELECT 1 FROM public.profiles WHERE id=auth.uid()
+      AND organization_id IS NULL AND role IN ('patient','viewer') AND onboarding_status IN ('pending','skipped'));
+END;
+$$;
+REVOKE ALL ON FUNCTION public.can_write_registration_draft_manifest(text) FROM PUBLIC,anon,authenticated;
+GRANT EXECUTE ON FUNCTION public.can_write_registration_draft_manifest(text) TO authenticated;
+DROP POLICY IF EXISTS "Users update own registration draft manifest" ON storage.objects;
+CREATE POLICY "Users update own registration draft manifest"
+ON storage.objects FOR UPDATE TO authenticated
+USING (bucket_id='documents' AND name='onboarding/'||auth.uid()::text||'/drafts/current.json')
+WITH CHECK (bucket_id='documents' AND public.can_write_registration_draft_manifest(name));
+
 DROP POLICY IF EXISTS "Users upload own onboarding evidence" ON storage.objects;
 CREATE POLICY "Users upload own onboarding evidence"
 ON storage.objects FOR INSERT
@@ -1176,7 +1194,8 @@ WITH CHECK (
     bucket_id = 'documents'
     AND (storage.foldername(name))[1] = 'onboarding'
     AND (storage.foldername(name))[2] = auth.uid()::TEXT
-    AND LOWER(storage.extension(name)) IN ('pdf', 'jpg', 'jpeg', 'png')
+    AND (LOWER(storage.extension(name)) IN ('pdf', 'jpg', 'jpeg', 'png')
+      OR public.can_write_registration_draft_manifest(name))
 );
 
 DROP POLICY IF EXISTS "Users read own onboarding evidence" ON storage.objects;
@@ -1190,7 +1209,11 @@ USING (
             (storage.foldername(name))[1] = 'onboarding'
             AND (storage.foldername(name))[2] = auth.uid()::TEXT
         )
-        OR public.p_is_admin()
+        OR (public.p_is_admin() AND (
+            (storage.foldername(name))[1] IS DISTINCT FROM 'onboarding'
+            OR EXISTS (SELECT 1 FROM public.organization_verification_documents evidence
+                WHERE evidence.storage_path = storage.objects.name)
+        ))
     )
 );
 
@@ -1207,9 +1230,32 @@ BEGIN
        OR current_setting('transaction_isolation') <> 'read committed' THEN
         RETURN false;
     END IF;
+    IF p_path LIKE 'onboarding/' || auth.uid()::text || '/drafts/%' THEN
+        -- Same lifecycle lock as manifest save and final registration.
+        PERFORM pg_advisory_xact_lock(hashtextextended(auth.uid()::text,0));
+    END IF;
     PERFORM 1 FROM storage.objects
       WHERE bucket_id = 'documents' AND name = p_path FOR UPDATE;
     IF NOT FOUND THEN RETURN false; END IF;
+    IF p_path LIKE 'onboarding/' || auth.uid()::text || '/drafts/files/%' AND EXISTS (
+        SELECT 1 FROM storage.objects manifest
+        WHERE manifest.bucket_id='documents'
+          AND manifest.name='onboarding/' || auth.uid()::text || '/drafts/current.json'
+          AND p_path IN (SELECT item->>'storagePath' FROM jsonb_array_elements(
+              CASE WHEN jsonb_typeof(manifest.user_metadata->'registrationDraft'->'documents')='array'
+                   THEN manifest.user_metadata->'registrationDraft'->'documents' ELSE '[]'::jsonb END) item)
+    ) THEN RETURN false; END IF;
+    IF p_path = 'onboarding/' || auth.uid()::text || '/drafts/current.json' THEN
+        -- Preserve exact submission receipt if any selected evidence is already linked.
+        RETURN NOT EXISTS (
+            SELECT 1 FROM storage.objects manifest
+            JOIN public.organization_verification_documents evidence ON evidence.storage_path IN
+                (SELECT item->>'storagePath' FROM jsonb_array_elements(
+                    CASE WHEN jsonb_typeof(manifest.user_metadata->'registrationDraft'->'documents')='array'
+                         THEN manifest.user_metadata->'registrationDraft'->'documents' ELSE '[]'::jsonb END) item)
+            WHERE manifest.bucket_id='documents' AND manifest.name=p_path
+        );
+    END IF;
     RETURN NOT EXISTS (
         SELECT 1 FROM public.organization_verification_documents
         WHERE storage_path = p_path

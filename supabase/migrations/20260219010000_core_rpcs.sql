@@ -8865,6 +8865,66 @@ BEGIN
 END;
 $$;
 
+-- Durable owner-private registration draft: Storage current manifest + immutable files.
+-- Values are allowlisted; helper is read-only and reached only through the canonical RPC.
+CREATE OR REPLACE FUNCTION public.read_console_registration_draft(p_actor uuid)
+RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE manifest storage.objects%ROWTYPE; d jsonb; f jsonb; item jsonb;
+ prefix text:='onboarding/'||p_actor::text||'/drafts/'; p text;
+ paths text[]:=ARRAY[]::text[]; docs jsonb:='[]'::jsonb;
+ mime text; size_text text; sz bigint; linked integer:=0; eligible boolean;
+BEGIN
+ IF p_actor IS NULL OR p_actor IS DISTINCT FROM auth.uid() THEN RAISE EXCEPTION 'Authentication required'; END IF;
+ PERFORM pg_advisory_xact_lock(hashtextextended(p_actor::text,0));
+ SELECT EXISTS(SELECT 1 FROM public.profiles WHERE id=p_actor AND organization_id IS NULL
+  AND role IN ('patient','viewer') AND onboarding_status IN ('pending','skipped')) INTO eligible;
+ SELECT * INTO manifest FROM storage.objects o WHERE o.bucket_id='documents' AND o.name=prefix||'current.json' FOR SHARE;
+ IF NOT FOUND THEN RETURN jsonb_build_object('status','none'); END IF;
+ d:=manifest.user_metadata->'registrationDraft'; f:=d->'form';
+ IF jsonb_typeof(d) IS DISTINCT FROM 'object' OR octet_length(d::text)>12288
+ OR d->>'saveId' IS NULL OR d->>'saveId' !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+ OR coalesce(d->>'step','') !~ '^[123]$' OR coalesce(d->>'card','') !~ '^[0-3]$'
+ OR jsonb_typeof(f) IS DISTINCT FROM 'object'
+ OR (f - ARRAY['organizationMode','organizationType','organizationName','facilitySearch','existingFacilityId','existingFacilityName','existingFacilityAddress','registrationNumber','contactEmail','phone','country','district','address','city','state','claimNote','location']) <> '{}'::jsonb
+ OR EXISTS(SELECT 1 FROM jsonb_each(f) kv WHERE kv.key<>'location' AND
+   (jsonb_typeof(kv.value) NOT IN ('string','null') OR octet_length(kv.value::text)>2048))
+ OR coalesce(f->>'organizationMode','new') NOT IN ('new','existing')
+ OR coalesce(f->>'organizationType','') NOT IN ('','hospital','clinic','ambulance_service')
+ OR jsonb_typeof(d->'documents') IS DISTINCT FROM 'array'
+ THEN RAISE EXCEPTION 'DRAFT_INVALID'; END IF;
+ IF f ? 'location' AND jsonb_typeof(f->'location') IS DISTINCT FROM 'null' THEN
+   IF jsonb_typeof(f->'location') IS DISTINCT FROM 'object'
+    OR (f->'location') - ARRAY['lat','lng'] <> '{}'::jsonb
+    OR jsonb_typeof(f->'location'->'lat') IS DISTINCT FROM 'number'
+    OR jsonb_typeof(f->'location'->'lng') IS DISTINCT FROM 'number'
+    OR (f->'location'->>'lat')::numeric NOT BETWEEN -90 AND 90 OR (f->'location'->>'lng')::numeric NOT BETWEEN -180 AND 180
+    THEN RAISE EXCEPTION 'DRAFT_INVALID'; END IF;
+ END IF;
+ IF jsonb_array_length(d->'documents')>3 THEN RAISE EXCEPTION 'DRAFT_INVALID'; END IF;
+ FOR item IN SELECT value FROM jsonb_array_elements(d->'documents') LOOP
+   p:=item->>'storagePath';
+   IF p IS NULL OR p !~ ('^'||prefix||'files/[0-9a-f-]{36}[.](pdf|jpg|jpeg|png)$') OR p=ANY(paths)
+    OR coalesce(item->>'documentType','') NOT IN ('registration','license','identity','other')
+    OR length(coalesce(item->>'originalName','')) NOT BETWEEN 1 AND 180 THEN RAISE EXCEPTION 'DRAFT_INVALID'; END IF;
+   paths:=array_append(paths,p);
+   SELECT lower(o.metadata->>'mimetype'),o.metadata->>'size' INTO mime,size_text
+   FROM storage.objects o WHERE o.bucket_id='documents' AND o.name=p FOR SHARE;
+   IF NOT FOUND OR size_text IS NULL OR size_text !~ '^[0-9]{1,8}$' OR mime IS DISTINCT FROM
+    (CASE lower(storage.extension(p)) WHEN 'pdf' THEN 'application/pdf' WHEN 'jpg' THEN 'image/jpeg' WHEN 'jpeg' THEN 'image/jpeg' WHEN 'png' THEN 'image/png' END)
+    THEN RAISE EXCEPTION 'DRAFT_FILE_INVALID'; END IF;
+   sz:=size_text::bigint;
+   IF sz NOT BETWEEN 1 AND 10485760 OR item->>'mimeType' IS DISTINCT FROM mime OR item->>'sizeBytes' IS DISTINCT FROM sz::text THEN RAISE EXCEPTION 'DRAFT_FILE_INVALID'; END IF;
+   docs:=docs||jsonb_build_array(jsonb_build_object('storagePath',p,'documentType',item->>'documentType','originalName',item->>'originalName','mimeType',mime,'sizeBytes',sz));
+   IF EXISTS (SELECT 1 FROM public.organization_verification_documents e WHERE e.storage_path=p AND e.uploaded_by=p_actor) THEN linked:=linked+1; END IF;
+ END LOOP;
+ IF NOT eligible AND (linked=0 OR linked<>jsonb_array_length(docs)) THEN RETURN jsonb_build_object('status','not_eligible'); END IF;
+ IF eligible AND linked<>0 THEN RAISE EXCEPTION 'DRAFT_RECEIPT_UNCERTAIN'; END IF;
+ RETURN jsonb_build_object('status',CASE WHEN eligible THEN 'saved' ELSE 'submitted' END,
+   'saveId',d->>'saveId','step',(d->>'step')::integer,'card',(d->>'card')::integer,'form',f,'documents',docs);
+END;
+$$;
+REVOKE ALL ON FUNCTION public.read_console_registration_draft(uuid) FROM PUBLIC,anon,authenticated;
+
 CREATE OR REPLACE FUNCTION public.provision_console_organization(p_payload JSONB)
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -8903,9 +8963,25 @@ DECLARE
     v_evidence_count INTEGER;
     v_inserted_count INTEGER;
     v_new_evidence_count INTEGER := 0;
+    v_draft JSONB;
+    v_draft_receipts JSONB := '[]'::JSONB;
+    v_draft_existing public.organization_verification_documents%ROWTYPE;
 BEGIN
     IF v_actor_id IS NULL THEN
         RAISE EXCEPTION 'Authentication required';
+    END IF;
+
+    IF p_payload->>'action' = 'read_registration_draft' THEN
+        RETURN public.read_console_registration_draft(v_actor_id);
+    END IF;
+    IF jsonb_typeof(v_documents) = 'array' AND EXISTS (
+      SELECT 1 FROM jsonb_array_elements(v_documents) d
+      WHERE d->>'storagePath' LIKE 'onboarding/' || v_actor_id::text || '/drafts/%'
+    ) AND (p_payload->>'draftSaveId' IS NULL OR p_payload->>'action'='append_verification_evidence') THEN
+      RAISE EXCEPTION 'DRAFT_REQUIRED';
+    END IF;
+    IF p_payload->>'action'='append_verification_evidence' AND p_payload->>'draftSaveId' IS NOT NULL THEN
+      RAISE EXCEPTION 'DRAFT_REQUIRED';
     END IF;
 
     -- Post-registration evidence is explicit, never inferred from the founder's first facility.
@@ -9039,6 +9115,22 @@ BEGIN
 
     IF NOT FOUND THEN
         RAISE EXCEPTION 'PROFILE_NOT_READY';
+    END IF;
+
+    IF p_payload->>'draftSaveId' IS NOT NULL THEN
+        IF p_payload->>'termsAccepted' IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 'TERMS_REQUIRED'; END IF;
+        v_draft:=public.read_console_registration_draft(v_actor_id);
+        IF v_draft->>'status' NOT IN ('saved','submitted') OR v_draft->>'saveId' IS DISTINCT FROM p_payload->>'draftSaveId' THEN
+            RAISE EXCEPTION 'DRAFT_STALE';
+        END IF;
+        IF jsonb_array_length(v_draft->'documents') NOT BETWEEN 1 AND 3 OR v_documents IS DISTINCT FROM v_draft->'documents' THEN
+            RAISE EXCEPTION 'DRAFT_DOCUMENTS_CONFLICT';
+        END IF;
+        IF v_org_type IS DISTINCT FROM lower(btrim(coalesce(v_draft->'form'->>'organizationType','')))
+          OR v_org_name IS DISTINCT FROM btrim(coalesce(v_draft->'form'->>'organizationName',''))
+          OR v_existing_facility_text IS DISTINCT FROM
+             (CASE WHEN v_draft->'form'->>'organizationMode'='existing' THEN nullif(v_draft->'form'->>'existingFacilityId','') ELSE NULL END)
+          THEN RAISE EXCEPTION 'DRAFT_TARGET_CONFLICT'; END IF;
     END IF;
 
     IF v_profile.organization_id IS NOT NULL THEN
@@ -9266,6 +9358,9 @@ BEGIN
         RETURNING * INTO v_profile;
     END IF;
 
+    IF v_draft IS NOT NULL AND (v_org.organization_type IS DISTINCT FROM v_org_type OR v_org.name IS DISTINCT FROM v_org_name) THEN
+        RAISE EXCEPTION 'DRAFT_TARGET_CONFLICT';
+    END IF;
     IF v_existing_facility_id IS NOT NULL
        AND v_facility.id IS DISTINCT FROM v_existing_facility_id THEN
         RAISE EXCEPTION 'FACILITY_SELECTION_CONFLICT';
@@ -9333,6 +9428,20 @@ BEGIN
 
         GET DIAGNOSTICS v_inserted_count = ROW_COUNT;
         v_new_evidence_count := v_new_evidence_count + v_inserted_count;
+        IF v_draft IS NOT NULL THEN
+          SELECT * INTO v_draft_existing FROM public.organization_verification_documents WHERE storage_path=v_document_path;
+          IF NOT FOUND OR v_draft_existing.organization_id IS DISTINCT FROM v_org.id
+            OR v_draft_existing.facility_id IS DISTINCT FROM v_facility.id
+            OR v_draft_existing.facility_claim_id IS DISTINCT FROM v_claim.id
+            OR v_draft_existing.uploaded_by IS DISTINCT FROM v_actor_id
+            OR v_draft_existing.document_type IS DISTINCT FROM v_document_type
+            OR v_draft_existing.original_name IS DISTINCT FROM v_original_name
+            OR v_draft_existing.mime_type IS DISTINCT FROM v_mime_type
+            OR v_draft_existing.size_bytes IS DISTINCT FROM v_size_bytes
+            THEN RAISE EXCEPTION 'DOCUMENT_ALREADY_ASSIGNED'; END IF;
+          v_draft_receipts:=v_draft_receipts||jsonb_build_array(jsonb_build_object(
+            'documentId',v_draft_existing.id,'storagePath',v_draft_existing.storage_path));
+        END IF;
     END LOOP;
 
     IF v_new_evidence_count > 0 THEN
@@ -9411,6 +9520,8 @@ BEGIN
             'lane', 'organization',
             'status', v_org.verification_status
         ),
+        'draftReceipt', CASE WHEN v_draft IS NULL THEN NULL ELSE jsonb_build_object(
+            'saveId',v_draft->>'saveId','documents',v_draft_receipts) END,
         'evidence', jsonb_build_object(
             'count', v_evidence_count,
             'status', CASE WHEN v_evidence_count > 0 THEN 'submitted' ELSE 'not_submitted' END
